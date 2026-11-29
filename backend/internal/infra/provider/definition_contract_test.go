@@ -25,7 +25,7 @@ func TestProductionProviderDefinitionsMatchImplementedCapabilities(t *testing.T)
 	registry := provider.NewRegistry(
 		cliprovider.NewAdapter(cliprovider.Config{}, nil),
 		webprovider.NewAdapter(webprovider.Config{}, nil, nil, nil, nil),
-		consoleprovider.NewAdapter(consoleprovider.Config{}, nil, nil),
+		consoleprovider.NewAdapter(consoleprovider.Config{}, nil, nil, nil),
 	)
 	if err := registry.Validate(); err != nil {
 		t.Fatalf("production registry validation failed: %v", err)
@@ -46,9 +46,10 @@ func TestProductionProviderDefinitionsMatchImplementedCapabilities(t *testing.T)
 	}{
 		{
 			provider: account.ProviderBuild, catalog: provider.ModelCatalogRemote, quota: provider.QuotaBilling,
-			capabilities: []modeldomain.Capability{modeldomain.CapabilityResponses},
+			capabilities: []modeldomain.Capability{modeldomain.CapabilityResponses, modeldomain.CapabilityVideo},
 			credential:   provider.CredentialSurface{AuthType: account.AuthTypeOAuth, Import: true, Refresh: true, DeviceOAuth: true},
 			conversation: provider.ConversationSurface{Responses: true, ChatCompletions: true, Messages: true, Compact: true, StoredResponses: true},
+			media:        provider.MediaSurface{VideoGeneration: true},
 			inference:    provider.InferencePolicy{Usage: provider.UsageUpstream},
 		},
 		{
@@ -60,11 +61,12 @@ func TestProductionProviderDefinitionsMatchImplementedCapabilities(t *testing.T)
 			inference:    provider.InferencePolicy{Usage: provider.UsageEstimated, RetryForbiddenAsEgress: true},
 		},
 		{
-			provider: account.ProviderConsole, catalog: provider.ModelCatalogStatic, quota: provider.QuotaLocalWindow,
-			capabilities: []modeldomain.Capability{modeldomain.CapabilityResponses},
+			provider: account.ProviderConsole, catalog: provider.ModelCatalogStatic, quota: provider.QuotaRemoteWindow,
+			capabilities: []modeldomain.Capability{modeldomain.CapabilityResponses, modeldomain.CapabilityImage, modeldomain.CapabilityImageEdit, modeldomain.CapabilityVideo, modeldomain.CapabilityTTS, modeldomain.CapabilitySTT, modeldomain.CapabilityRealtime},
 			credential:   provider.CredentialSurface{AuthType: account.AuthTypeSSO, Import: true},
 			conversation: provider.ConversationSurface{Responses: true, ChatCompletions: true, Messages: true},
-			inference:    provider.InferencePolicy{Usage: provider.UsageUpstream},
+			media:        provider.MediaSurface{ImageGeneration: true, ImageEdit: true, VideoGeneration: true, TTS: true, STT: true, Realtime: true},
+			inference:    provider.InferencePolicy{Usage: provider.UsageUpstream, RetryForbiddenAsEgress: true},
 		},
 	}
 	for _, test := range tests {
@@ -88,6 +90,9 @@ func TestProductionProviderDefinitionsMatchImplementedCapabilities(t *testing.T)
 	}
 	if !registry.SupportsResponseCompaction(account.ProviderBuild) || registry.SupportsResponseCompaction(account.ProviderWeb) || registry.SupportsResponseCompaction(account.ProviderConsole) {
 		t.Fatal("response compaction capability boundary is inconsistent")
+	}
+	if !registry.SupportsConversation(account.ProviderBuild, "compaction") || registry.SupportsConversation(account.ProviderWeb, "compaction") || registry.SupportsConversation(account.ProviderConsole, "compaction") {
+		t.Fatal("compaction operation capability boundary is inconsistent")
 	}
 	definition, _ := registry.Definition(account.ProviderWeb)
 	definition.ModelCapabilities[0] = modeldomain.CapabilityResponses

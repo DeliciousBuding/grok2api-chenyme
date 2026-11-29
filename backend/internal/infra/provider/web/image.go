@@ -8,7 +8,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime/multipart"
 	"net/http"
+	"net/textproto"
 	"net/url"
 	"sort"
 	"strings"
@@ -22,20 +24,23 @@ import (
 	mediadomain "github.com/chenyme/grok2api/backend/internal/domain/media"
 	"github.com/chenyme/grok2api/backend/internal/infra/egress"
 	"github.com/chenyme/grok2api/backend/internal/infra/provider"
+	"github.com/chenyme/grok2api/backend/internal/infra/provider/conversation"
 )
 
 const (
-	maxGeneratedImages   = 10
-	mediaOutputAttempts  = 3
-	imageDownloadTimeout = 60 * time.Second
+	maxGeneratedImages            = 10
+	mediaOutputAttempts           = 3
+	imageDownloadTimeout          = 60 * time.Second
+	imagineSelfUploadSource       = "IMAGINE_SELF_UPLOAD_FILE_SOURCE"
+	directFileUploadResponseLimit = 2 << 20
 )
 
 var errLiteImageReady = errors.New("Lite 图片已完成")
 
 type imagineModelConfig struct {
-	Pro             bool
-	NativeBatchSize int
-	MaxReturnCount  int
+	Pro            bool
+	ExpectedCount  int
+	MaxReturnCount int
 }
 
 type imagineImageValue struct {
@@ -43,32 +48,33 @@ type imagineImageValue struct {
 	URL      string
 	Blob     string
 	Position int
+	Width    int
+	Height   int
 	position bool
 }
 
 type imagineSlot struct {
-	image     imagineImageValue
-	completed bool
-	moderated bool
-	emitted   bool
+	image          imagineImageValue
+	preview        imagineImageValue
+	final          bool
+	previewReady   bool
+	previewEmitted bool
+	completed      bool
+	moderated      bool
+	emitted        bool
 }
 
 type imagineCollector struct {
+	requestID     string
 	slots         map[string]*imagineSlot
 	terminalCount int
 }
 
-func resolveImagineModel(model, resolution string, count int) (imagineModelConfig, bool) {
+func resolveImagineModel(model string, pro bool, count int) (imagineModelConfig, bool) {
 	if model != "imagine" {
 		return imagineModelConfig{}, false
 	}
-	batchSize := 4
-	if count > 8 {
-		batchSize = 12
-	} else if count > 4 {
-		batchSize = 8
-	}
-	return imagineModelConfig{Pro: resolution == "2k", NativeBatchSize: batchSize, MaxReturnCount: 10}, true
+	return imagineModelConfig{Pro: pro, ExpectedCount: count, MaxReturnCount: 10}, true
 }
 
 func invalidImageRequest(message string) (*provider.Response, error) {
@@ -77,14 +83,35 @@ func invalidImageRequest(message string) (*provider.Response, error) {
 	}}), nil
 }
 
-func newImagineCollector() *imagineCollector {
-	return &imagineCollector{slots: make(map[string]*imagineSlot)}
+func imageGenerationUserError(message, param, code string) (*provider.Response, error) {
+	return jsonProviderResponse(http.StatusBadRequest, map[string]any{"error": map[string]any{
+		"message": message, "type": "image_generation_user_error", "param": param, "code": code,
+	}}), nil
+}
+
+func newImagineCollector(requestID ...string) *imagineCollector {
+	var reqID string
+	if len(requestID) > 0 {
+		reqID = strings.TrimSpace(requestID[0])
+	}
+	return &imagineCollector{requestID: reqID, slots: make(map[string]*imagineSlot)}
 }
 
 func (c *imagineCollector) Accept(message map[string]any) {
 	typeName, _ := message["type"].(string)
 	if typeName != "image" && typeName != "json" {
 		return
+	}
+	if c.requestID != "" {
+		msgReqID := firstString(message, "requestId", "request_id", "req_id", "reqId")
+		if msgReqID == "" {
+			if item, ok := message["item"].(map[string]any); ok {
+				msgReqID = firstString(item, "requestId", "request_id")
+			}
+		}
+		if msgReqID != c.requestID {
+			return
+		}
 	}
 	rawURL, _ := message["url"].(string)
 	imageID := firstString(message, "image_id", "job_id", "id")
@@ -100,12 +127,27 @@ func (c *imagineCollector) Accept(message map[string]any) {
 		c.slots[imageID] = slot
 	}
 	if typeName == "image" {
-		slot.image.URL = absoluteAssetURL(rawURL)
-		slot.image.Blob, _ = message["blob"].(string)
 		if position, ok := firstInt(message, "side_by_side_index", "order", "grid_index"); ok {
 			slot.image.Position = position
 			slot.image.position = true
 		}
+		width, _ := numberAsInt(message["width"])
+		height, _ := numberAsInt(message["height"])
+		progress, hasProgress := numberAsInt(message["percentage_complete"])
+		if hasProgress && progress < 100 {
+			slot.preview = imagineImageValue{
+				ID: imageID, URL: absoluteAssetURL(rawURL), Position: slot.image.Position,
+				Width: width, Height: height, position: slot.image.position,
+			}
+			slot.preview.Blob, _ = message["blob"].(string)
+			slot.previewReady = true
+			return
+		}
+		slot.image.URL = absoluteAssetURL(rawURL)
+		slot.image.Blob, _ = message["blob"].(string)
+		slot.image.Width = width
+		slot.image.Height = height
+		slot.final = true
 		return
 	}
 	status, _ := message["current_status"].(string)
@@ -113,8 +155,19 @@ func (c *imagineCollector) Accept(message map[string]any) {
 		slot.image.Position = position
 		slot.image.position = true
 	}
+	if width, ok := numberAsInt(message["width"]); ok && slot.image.Width == 0 {
+		slot.image.Width = width
+	}
+	if height, ok := numberAsInt(message["height"]); ok && slot.image.Height == 0 {
+		slot.image.Height = height
+	}
 	if status != "completed" {
 		return
+	}
+	if rawURL != "" && !slot.final {
+		slot.image.URL = absoluteAssetURL(rawURL)
+		slot.image.Blob, _ = message["blob"].(string)
+		slot.final = true
 	}
 	if !slot.completed {
 		slot.completed = true
@@ -128,7 +181,7 @@ func (c *imagineCollector) Done(expected int) bool {
 		return false
 	}
 	for _, slot := range c.slots {
-		if slot.completed && !slot.moderated && slot.image.URL == "" && slot.image.Blob == "" {
+		if slot.completed && !slot.moderated && (!slot.final || (slot.image.URL == "" && slot.image.Blob == "")) {
 			return false
 		}
 	}
@@ -138,30 +191,39 @@ func (c *imagineCollector) Done(expected int) bool {
 func (c *imagineCollector) Images() []imagineImageValue {
 	values := make([]imagineImageValue, 0, len(c.slots))
 	for _, slot := range c.slots {
-		if slot.completed && !slot.moderated && (slot.image.URL != "" || slot.image.Blob != "") {
+		if slot.completed && !slot.moderated && slot.final && (slot.image.URL != "" || slot.image.Blob != "") {
 			values = append(values, slot.image)
 		}
 	}
-	sort.SliceStable(values, func(i, j int) bool {
-		if values[i].position != values[j].position {
-			return values[i].position
-		}
-		if values[i].Position != values[j].Position {
-			return values[i].Position < values[j].Position
-		}
-		return values[i].ID < values[j].ID
-	})
+	sortImagineImages(values)
 	return values
 }
 
 func (c *imagineCollector) ReadyImages() []imagineImageValue {
 	values := make([]imagineImageValue, 0, len(c.slots))
 	for _, slot := range c.slots {
-		if slot.completed && !slot.moderated && !slot.emitted && (slot.image.URL != "" || slot.image.Blob != "") {
+		if slot.completed && !slot.moderated && slot.final && !slot.emitted && (slot.image.URL != "" || slot.image.Blob != "") {
 			slot.emitted = true
 			values = append(values, slot.image)
 		}
 	}
+	sortImagineImages(values)
+	return values
+}
+
+func (c *imagineCollector) ReadyPreviews() []imagineImageValue {
+	values := make([]imagineImageValue, 0)
+	for _, slot := range c.slots {
+		if slot.previewReady && !slot.previewEmitted {
+			slot.previewEmitted = true
+			values = append(values, slot.preview)
+		}
+	}
+	sortImagineImages(values)
+	return values
+}
+
+func sortImagineImages(values []imagineImageValue) {
 	sort.SliceStable(values, func(i, j int) bool {
 		if values[i].position != values[j].position {
 			return values[i].position
@@ -171,7 +233,16 @@ func (c *imagineCollector) ReadyImages() []imagineImageValue {
 		}
 		return values[i].ID < values[j].ID
 	})
-	return values
+}
+
+func (c *imagineCollector) UsableCount() int {
+	count := 0
+	for _, slot := range c.slots {
+		if slot.completed && !slot.moderated && slot.final && (slot.image.URL != "" || slot.image.Blob != "") {
+			count++
+		}
+	}
+	return count
 }
 
 func firstString(value map[string]any, keys ...string) string {
@@ -211,6 +282,15 @@ func (a *Adapter) GenerateImage(ctx context.Context, request provider.ImageGener
 	if count <= 0 {
 		count = 1
 	}
+	if request.Streaming && count != 1 {
+		return imageGenerationUserError("Streaming is only supported with n=1.", "input", "unsupported_parameter")
+	}
+	if request.PartialImages < 0 || request.PartialImages > 3 {
+		return invalidImageRequest("partial_images 必须在 0 到 3 之间")
+	}
+	if request.PartialImages > 0 && !request.Streaming {
+		return invalidImageRequest("partial_images 仅可在 stream=true 时使用")
+	}
 	format := strings.ToLower(strings.TrimSpace(request.ResponseFormat))
 	if format == "" {
 		format = "url"
@@ -228,7 +308,7 @@ func (a *Adapter) GenerateImage(ctx context.Context, request provider.ImageGener
 	}
 	if protocolModel == "imagine-lite" {
 		if request.Streaming {
-			return invalidImageRequest("grok-imagine-image 不支持 stream")
+			return invalidImageRequest("grok-imagine-image-lite 不支持 stream")
 		}
 		if count > maxGeneratedImages {
 			return invalidImageRequest("n 不能超过 10")
@@ -239,21 +319,14 @@ func (a *Adapter) GenerateImage(ctx context.Context, request provider.ImageGener
 	if err != nil {
 		return invalidImageRequest(err.Error())
 	}
-	resolution := strings.ToLower(strings.TrimSpace(request.Resolution))
-	if resolution == "" {
-		resolution = "1k"
-	}
-	if resolution != "1k" && resolution != "2k" {
-		return invalidImageRequest("resolution 必须是 1k 或 2k")
-	}
-	modelConfig, ok := resolveImagineModel(protocolModel, resolution, count)
+	modelConfig, ok := resolveImagineModel(protocolModel, spec.ImaginePro, count)
 	if !ok {
 		return invalidImageRequest("模型不支持图片生成")
 	}
 	if count > modelConfig.MaxReturnCount {
-		return invalidImageRequest(fmt.Sprintf("resolution=%s 时 n 不能超过 %d", resolution, modelConfig.MaxReturnCount))
+		return invalidImageRequest(fmt.Sprintf("n 不能超过 %d", modelConfig.MaxReturnCount))
 	}
-	return a.generateWSImage(ctx, request, count, format, ratio, resolution, modelConfig)
+	return a.generateWSImage(ctx, request, count, format, ratio, modelConfig)
 }
 
 func (a *Adapter) generateLiteImage(ctx context.Context, request provider.ImageGenerationRequest, count int, format string) (*provider.Response, error) {
@@ -262,6 +335,10 @@ func (a *Adapter) generateLiteImage(ctx context.Context, request provider.ImageG
 	for len(urls) < count {
 		value, err := a.generateLiteImageURL(ctx, request.Credential, spec, request.Prompt)
 		if err != nil {
+			var mediaErr *webMediaUpstreamError
+			if errors.As(err, &mediaErr) && len(urls) == 0 {
+				return mediaErr.providerResponse(), nil
+			}
 			var upstreamErr *liteUpstreamError
 			if errors.As(err, &upstreamErr) && len(urls) == 0 {
 				return upstreamErr.Response(), nil
@@ -299,18 +376,33 @@ func (e *liteUpstreamError) Response() *provider.Response {
 
 func (a *Adapter) generateLiteImageURL(ctx context.Context, credential account.Credential, spec ModelSpec, prompt string) (string, error) {
 	for attempt := 0; attempt < 2; attempt++ {
-		upstream, lease, _, statsigTarget, err := a.openChat(ctx, credential, "", spec, normalizedChatInput{Prompt: "Drawing: " + prompt})
+		upstream, lease, _, statsigTarget, err := a.openChat(ctx, credential, "", spec, normalizedChatInput{Prompt: "Drawing: " + prompt}, gatewayOpenOptions{deferForbidden: true})
 		if err != nil {
 			return "", err
 		}
 		if upstream.StatusCode < 200 || upstream.StatusCode >= 300 {
-			body, _ := io.ReadAll(io.LimitReader(upstream.Body, 1<<20))
+			body, _ := io.ReadAll(io.LimitReader(upstream.Body, webMediaDiagnosticBodyLimit+1))
 			_ = upstream.Body.Close()
+			truncated := len(body) > webMediaDiagnosticBodyLimit
+			if truncated {
+				body = body[:webMediaDiagnosticBodyLimit]
+			}
 			if upstream.StatusCode == http.StatusForbidden {
-				if attempt == 0 && a.invalidateSignedStatsig(http.MethodPost, statsigTarget) {
-					lease.Release()
-					continue
+				upstreamErr := newWebMediaUpstreamError(upstream.StatusCode, body, truncated)
+				a.logWebMediaUpstreamRejection("image_lite_handshake", upstream, upstreamErr)
+				if isClearanceRefreshableMediaError(upstreamErr) {
+					// The failed WebSocket handshake invalidates the current browser
+					// session. Statsig is independent and must not gate reacquiring
+					// a fresh lease for the retry.
+					lease.InvalidateClearance()
+					_ = a.invalidateSignedStatsig(http.MethodPost, statsigTarget)
+					if attempt == 0 {
+						lease.Release()
+						continue
+					}
 				}
+				lease.Release()
+				return "", upstreamErr
 			}
 			a.egress.Feedback(context.WithoutCancel(ctx), lease.NodeID, upstream.StatusCode, nil)
 			lease.Release()
@@ -341,7 +433,11 @@ func (a *Adapter) generateLiteImageURL(ctx context.Context, credential account.C
 			status := 0
 			if errors.Is(consumeErr, errWebAntiBot) {
 				status = http.StatusForbidden
-				if attempt == 0 && a.invalidateSignedStatsig(http.MethodPost, statsigTarget) {
+				// A challenge can arrive inside an otherwise successful stream,
+				// so the handshake path cannot invalidate it for us.
+				lease.InvalidateClearance()
+				if attempt == 0 {
+					_ = a.invalidateSignedStatsig(http.MethodPost, statsigTarget)
 					lease.Release()
 					continue
 				}
@@ -391,9 +487,9 @@ func (a *Adapter) generateLiteImageURL(ctx context.Context, credential account.C
 	return "", fmt.Errorf("Grok Web Lite 图片签名刷新失败")
 }
 
-func (a *Adapter) forwardLiteChatCompletion(ctx context.Context, request provider.ResponseResourceRequest, input openAIRequest, normalized normalizedChatInput, spec ModelSpec) (*provider.Response, error) {
-	if len(normalized.Images) > 0 {
-		return invalidImageRequest("grok-imagine-image 只支持文本生图；参考图片请使用 /v1/images/edits")
+func (a *Adapter) forwardImageChatCompletion(ctx context.Context, request provider.ResponseResourceRequest, input openAIRequest, normalized normalizedChatInput, spec ModelSpec) (*provider.Response, error) {
+	if len(normalized.Attachments) > 0 {
+		return invalidImageRequest("文生图模型只接受当前用户消息中的纯文本；图生图请使用 grok-imagine-image-edit 和 /v1/images/edits")
 	}
 	count := 1
 	format := "url"
@@ -411,18 +507,18 @@ func (a *Adapter) forwardLiteChatCompletion(ctx context.Context, request provide
 	if format != "url" && format != "b64_json" {
 		return invalidImageRequest("image_config.response_format 必须是 url 或 b64_json")
 	}
-	responseID := newWebID("resp")
-	streaming := input.Stream || request.Streaming
-	if streaming {
-		reader, writer := io.Pipe()
-		streamCtx, cancel := context.WithCancel(ctx)
-		go a.streamLiteChatImages(streamCtx, writer, request.Credential, spec, responseID, input.Model, normalized.Prompt, count, format)
-		return &provider.Response{StatusCode: http.StatusOK, Status: "200 OK", Header: streamHeaders(), Body: &cancelBody{ReadCloser: reader, cancel: cancel}, QuotaUnits: count}, nil
+	if spec.ProtocolModel != "imagine-lite" {
+		return a.forwardQualityImageChatCompletion(ctx, request, input, normalized, count, format)
 	}
+	responseID := newWebID("resp")
 	parsed := parsedChat{ResponseID: responseID, InputTokens: estimateTokens(normalized.Prompt)}
 	for range count {
 		rawURL, err := a.generateLiteImageURL(ctx, request.Credential, spec, normalized.Prompt)
 		if err != nil {
+			var mediaErr *webMediaUpstreamError
+			if errors.As(err, &mediaErr) && parsed.Text.Len() == 0 {
+				return mediaErr.providerResponse(), nil
+			}
 			var upstreamErr *liteUpstreamError
 			if errors.As(err, &upstreamErr) && parsed.Text.Len() == 0 {
 				return upstreamErr.Response(), nil
@@ -434,11 +530,18 @@ func (a *Adapter) forwardLiteChatCompletion(ctx context.Context, request provide
 			return nil, err
 		}
 		if parsed.Text.Len() > 0 {
-			parsed.Text.WriteString("\n\n")
+			parsed.appendText("\n\n")
 		}
-		parsed.Text.WriteString(liteImageMarkdown(item))
+		parsed.appendText(liteImageMarkdown(item))
 	}
-	payload := buildOpenAIResult("chat", responseID, input.Model, parsed, false)
+	if input.Stream || request.Streaming {
+		stream, err := buildImageCompatibilityStream(request.Operation, responseID, input.Model, &parsed)
+		if err != nil {
+			return nil, err
+		}
+		return &provider.Response{StatusCode: http.StatusOK, Status: "200 OK", Header: streamHeaders(), Body: io.NopCloser(bytes.NewReader(stream)), QuotaUnits: count}, nil
+	}
+	payload := buildOpenAIResult(request.Operation, responseID, input.Model, parsed, false)
 	data, err := json.Marshal(payload)
 	if err != nil {
 		return nil, err
@@ -446,33 +549,76 @@ func (a *Adapter) forwardLiteChatCompletion(ctx context.Context, request provide
 	return &provider.Response{StatusCode: http.StatusOK, Status: "200 OK", Header: jsonHeaders(), Body: io.NopCloser(bytes.NewReader(data)), QuotaUnits: count}, nil
 }
 
-func (a *Adapter) streamLiteChatImages(ctx context.Context, writer *io.PipeWriter, credential account.Credential, spec ModelSpec, responseID, model, prompt string, count int, format string) {
-	parsed := parsedChat{ResponseID: responseID, InputTokens: estimateTokens(prompt)}
-	writeStreamStart(writer, "chat", responseID, model, parsed.InputTokens)
-	for range count {
-		rawURL, err := a.generateLiteImageURL(ctx, credential, spec, prompt)
-		if err != nil {
-			_ = writer.CloseWithError(err)
-			return
-		}
-		item, err := a.imageDataItem(ctx, credential, imagineImageValue{URL: rawURL}, format)
-		if err != nil {
-			_ = writer.CloseWithError(err)
-			return
-		}
-		delta := liteImageMarkdown(item)
-		if parsed.Text.Len() > 0 {
-			delta = "\n\n" + delta
-		}
-		parsed.Text.WriteString(delta)
-		if err := writeStreamDelta(writer, "chat", responseID, model, "text", delta); err != nil {
-			_ = writer.CloseWithError(err)
-			return
-		}
+func (a *Adapter) forwardQualityImageChatCompletion(ctx context.Context, request provider.ResponseResourceRequest, input openAIRequest, normalized normalizedChatInput, count int, format string) (*provider.Response, error) {
+	aspectRatio := ""
+	resolution := ""
+	if input.ImageConfig != nil {
+		aspectRatio = input.ImageConfig.AspectRatio
+		resolution = input.ImageConfig.Resolution
 	}
-	payload := buildOpenAIResult("chat", responseID, model, parsed, false)
-	writeStreamDone(writer, "chat", responseID, model, parsed, payload)
-	_ = writer.Close()
+	generated, err := a.GenerateImage(ctx, provider.ImageGenerationRequest{
+		Credential: request.Credential, Model: request.Model, Prompt: normalized.Prompt,
+		Count: count, AspectRatio: aspectRatio, Resolution: resolution, ResponseFormat: format,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if generated.StatusCode < http.StatusOK || generated.StatusCode >= http.StatusMultipleChoices {
+		return generated, nil
+	}
+	defer generated.Body.Close()
+	var payload struct {
+		Data []map[string]any `json:"data"`
+	}
+	if err := json.NewDecoder(generated.Body).Decode(&payload); err != nil {
+		return nil, provider.NewMediaPostProcessingError(provider.MediaPostProcessingStorage, fmt.Errorf("图片生成兼容响应解析失败: %w", err))
+	}
+	parsed := parsedChat{ResponseID: newWebID("resp"), InputTokens: estimateTokens(normalized.Prompt)}
+	for _, item := range payload.Data {
+		markdown := liteImageMarkdown(item)
+		if markdown == "" {
+			continue
+		}
+		if parsed.Text.Len() > 0 {
+			parsed.appendText("\n\n")
+		}
+		parsed.appendText(markdown)
+	}
+	if parsed.Text.Len() == 0 {
+		return nil, fmt.Errorf("图片生成兼容响应中没有图片")
+	}
+	if input.Stream || request.Streaming {
+		stream, err := buildImageCompatibilityStream(request.Operation, parsed.ResponseID, input.Model, &parsed)
+		if err != nil {
+			return nil, err
+		}
+		return &provider.Response{StatusCode: http.StatusOK, Status: "200 OK", Header: streamHeaders(), Body: io.NopCloser(bytes.NewReader(stream)), QuotaUnits: generated.QuotaUnits}, nil
+	}
+	result := buildOpenAIResult(request.Operation, parsed.ResponseID, input.Model, parsed, false)
+	data, err := json.Marshal(result)
+	if err != nil {
+		return nil, err
+	}
+	return &provider.Response{StatusCode: http.StatusOK, Status: "200 OK", Header: jsonHeaders(), Body: io.NopCloser(bytes.NewReader(data)), QuotaUnits: generated.QuotaUnits}, nil
+}
+
+func buildImageCompatibilityStream(operation, responseID, model string, parsed *parsedChat) ([]byte, error) {
+	var stream bytes.Buffer
+	writeStreamStart(&stream, operation, responseID, model, parsed.InputTokens)
+	if operation == conversation.OperationResponses {
+		responsesStream := newWebResponsesStream(&stream, responseID)
+		if err := responsesStream.Delta("text", parsed.Text.String()); err != nil {
+			return nil, err
+		}
+		if err := responsesStream.Finish(parsed); err != nil {
+			return nil, err
+		}
+	} else if err := writeStreamDelta(&stream, operation, responseID, model, "text", parsed.Text.String()); err != nil {
+		return nil, err
+	}
+	payload := buildOpenAIResult(operation, responseID, model, *parsed, false)
+	writeStreamDone(&stream, operation, responseID, model, *parsed, payload)
+	return stream.Bytes(), nil
 }
 
 func liteImageMarkdown(item map[string]any) string {
@@ -489,13 +635,31 @@ func liteImageMarkdown(item map[string]any) string {
 	return ""
 }
 
-func (a *Adapter) generateWSImage(ctx context.Context, request provider.ImageGenerationRequest, count int, format, ratio, resolution string, modelConfig imagineModelConfig) (*provider.Response, error) {
+func (a *Adapter) generateWSImage(ctx context.Context, request provider.ImageGenerationRequest, count int, format, ratio string, modelConfig imagineModelConfig) (*provider.Response, error) {
+	for attempt := 0; attempt < 2; attempt++ {
+		response, err := a.generateWSImageAttempt(ctx, request, count, format, ratio, modelConfig)
+		if err == nil {
+			return response, nil
+		}
+		var upstreamErr *webMediaUpstreamError
+		if !errors.As(err, &upstreamErr) || !isClearanceRefreshableMediaError(upstreamErr) || attempt > 0 {
+			if errors.As(err, &upstreamErr) {
+				return upstreamErr.providerResponse(), nil
+			}
+			return nil, err
+		}
+		a.log().Warn("web_image_clearance_retry", "operation", "imagine", "status", upstreamErr.status, "body_kind", upstreamErr.bodyKind)
+	}
+	return nil, fmt.Errorf("Imagine WebSocket Clearance 重试耗尽")
+}
+
+func (a *Adapter) generateWSImageAttempt(ctx context.Context, request provider.ImageGenerationRequest, count int, format, ratio string, modelConfig imagineModelConfig) (*provider.Response, error) {
 	cfg := a.config()
 	token, err := a.cipher.Decrypt(request.Credential.EncryptedAccessToken)
 	if err != nil {
 		return nil, err
 	}
-	lease, err := a.egress.Acquire(ctx, domainegress.ScopeWeb, fmt.Sprintf("%d", request.Credential.ID))
+	lease, err := a.egress.AcquireCredential(ctx, domainegress.ScopeWeb, request.Credential)
 	if err != nil {
 		return nil, err
 	}
@@ -516,13 +680,32 @@ func (a *Adapter) generateWSImage(ctx context.Context, request provider.ImageGen
 	headers.Set("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
 	headers.Set("Cache-Control", "no-cache")
 	headers.Set("Pragma", "no-cache")
-	connection, response, err := lease.DialWebSocket(ctx, wsURL, headers, 30*time.Second)
+	connection, response, err := lease.DialWebSocketDeferredForbidden(ctx, wsURL, headers, 30*time.Second)
 	if err != nil {
-		status := 0
 		if response != nil {
-			status = response.StatusCode
+			var body []byte
+			if response.Body != nil {
+				body, _ = io.ReadAll(io.LimitReader(response.Body, webMediaDiagnosticBodyLimit+1))
+				_ = response.Body.Close()
+			}
+			truncated := len(body) > webMediaDiagnosticBodyLimit
+			if truncated {
+				body = body[:webMediaDiagnosticBodyLimit]
+			}
+			upstreamErr := newWebMediaUpstreamError(response.StatusCode, body, truncated)
+			if isClearanceRefreshableMediaError(upstreamErr) {
+				lease.InvalidateClearance()
+			}
+			a.logWebMediaUpstreamRejection("image_imagine_handshake", &http.Response{
+				StatusCode: response.StatusCode,
+				Header:     http.Header(response.Header).Clone(),
+			}, upstreamErr)
+			if response.StatusCode != http.StatusForbidden {
+				a.egress.Feedback(context.WithoutCancel(ctx), lease.NodeID, response.StatusCode, err)
+			}
+			return nil, upstreamErr
 		}
-		a.egress.Feedback(context.WithoutCancel(ctx), lease.NodeID, status, err)
+		a.egress.Feedback(context.WithoutCancel(ctx), lease.NodeID, 0, err)
 		return nil, fmt.Errorf("连接 Imagine WebSocket: %w", err)
 	}
 	connectionOwned := true
@@ -539,7 +722,8 @@ func (a *Adapter) generateWSImage(ctx context.Context, request provider.ImageGen
 		a.egress.Feedback(context.WithoutCancel(ctx), lease.NodeID, 0, err)
 		return nil, err
 	}
-	if err := connection.WriteJSON(imagineRequestMessage(newWebID("img"), request.Prompt, ratio, cfg.AllowNSFW, modelConfig.Pro, modelConfig.NativeBatchSize)); err != nil {
+	reqID := newWebID("img")
+	if err := connection.WriteJSON(imagineRequestMessage(reqID, request.Prompt, ratio, cfg.AllowNSFW, modelConfig.Pro, modelConfig.ExpectedCount)); err != nil {
 		a.egress.Feedback(context.WithoutCancel(ctx), lease.NodeID, 0, err)
 		return nil, err
 	}
@@ -548,13 +732,12 @@ func (a *Adapter) generateWSImage(ctx context.Context, request provider.ImageGen
 		streamCtx, cancel := context.WithCancel(ctx)
 		leaseOwned = false
 		connectionOwned = false
-		streamID := newWebID("imggen")
-		go a.streamImagineImages(streamCtx, writer, connection, lease, request.Credential, streamID, count, format, ratio, resolution, modelConfig)
+		go a.streamImagineImages(streamCtx, writer, connection, lease, request.Credential, count, request.PartialImages, modelConfig, reqID)
 		return &provider.Response{StatusCode: http.StatusOK, Status: "200 OK", Header: streamHeaders(), Body: &cancelBody{ReadCloser: reader, cancel: cancel}, QuotaUnits: count}, nil
 	}
 
-	collector := newImagineCollector()
-	for !collector.Done(modelConfig.NativeBatchSize) {
+	collector := newImagineCollector(reqID)
+	for collector.UsableCount() < count && !collector.Done(modelConfig.ExpectedCount) {
 		messageType, data, readErr := connection.ReadMessage()
 		if readErr != nil {
 			a.egress.Feedback(context.WithoutCancel(ctx), lease.NodeID, 0, readErr)
@@ -598,13 +781,53 @@ func (a *Adapter) generateWSImage(ctx context.Context, request provider.ImageGen
 	return result, err
 }
 
+// EditImage retries the complete browser media flow once after a challenge
+// response. Reacquiring the lease is required because the failed lease keeps
+// the immutable browser-session cookies that were rejected upstream.
 func (a *Adapter) EditImage(ctx context.Context, request provider.ImageEditRequest) (*provider.Response, error) {
+	for attempt := 0; attempt < 2; attempt++ {
+		response, err := a.editImageAttempt(ctx, request)
+		if err == nil {
+			return response, nil
+		}
+		var upstreamErr *webMediaUpstreamError
+		if !errors.As(err, &upstreamErr) || !isClearanceRefreshableMediaError(upstreamErr) || attempt > 0 {
+			if errors.As(err, &upstreamErr) {
+				return upstreamErr.providerResponse(), nil
+			}
+			return nil, err
+		}
+		a.log().Warn("web_image_clearance_retry", "operation", "edit", "status", upstreamErr.status, "body_kind", upstreamErr.bodyKind)
+	}
+	return nil, fmt.Errorf("图片编辑 Clearance 重试耗尽")
+}
+
+func (a *Adapter) editImageAttempt(ctx context.Context, request provider.ImageEditRequest) (*provider.Response, error) {
+	if strings.TrimSpace(request.Quality) != "" {
+		return invalidImageRequest("Grok Web 图片模型不支持 quality")
+	}
 	if len(request.ImageURLs) == 0 || len(request.ImageURLs) > 8 {
 		return jsonProviderResponse(http.StatusBadRequest, map[string]any{"error": map[string]any{"message": "image 数量必须在 1 到 8 之间", "type": "invalid_request_error"}}), nil
 	}
 	count := request.Count
 	if count <= 0 {
 		count = 1
+	}
+	if count != 1 {
+		return invalidImageRequest("Grok Web 图片编辑当前仅支持 n=1")
+	}
+	if request.PartialImages < 0 || request.PartialImages > 3 {
+		return invalidImageRequest("partial_images 必须在 0 到 3 之间")
+	}
+	if request.PartialImages > 0 && !request.Streaming {
+		return invalidImageRequest("partial_images 仅可在 stream=true 时使用")
+	}
+	resolution := strings.ToLower(strings.TrimSpace(request.Resolution))
+	if resolution == "" {
+		resolution = "1k"
+	}
+	if resolution != "1k" {
+		return invalidImageRequest("Grok Web 图片编辑当前仅支持 resolution=1k")
 	}
 	format := strings.ToLower(strings.TrimSpace(request.ResponseFormat))
 	if format == "" {
@@ -613,16 +836,25 @@ func (a *Adapter) EditImage(ctx context.Context, request provider.ImageEditReque
 	if format != "url" && format != "b64_json" {
 		return invalidImageRequest("response_format 必须是 url 或 b64_json")
 	}
+	ratio, err := resolveImageEditAspectRatio(request.AspectRatio, request.Size)
+	if err != nil {
+		return invalidImageRequest(err.Error())
+	}
 	cfg := a.config()
 	token, err := a.cipher.Decrypt(request.Credential.EncryptedAccessToken)
 	if err != nil {
 		return nil, err
 	}
-	lease, err := a.egress.Acquire(ctx, domainegress.ScopeWeb, fmt.Sprintf("%d", request.Credential.ID))
+	lease, err := a.egress.AcquireCredential(ctx, domainegress.ScopeWeb, request.Credential)
 	if err != nil {
 		return nil, err
 	}
-	defer lease.Release()
+	leaseOwned := true
+	defer func() {
+		if leaseOwned {
+			lease.Release()
+		}
+	}()
 	images := make([]provider.ImageInput, 0, len(request.ImageURLs))
 	for _, rawURL := range request.ImageURLs {
 		image, loadErr := a.loadChatImage(ctx, lease, rawURL, cfg.MaxInputImageBytes)
@@ -631,62 +863,238 @@ func (a *Adapter) EditImage(ctx context.Context, request provider.ImageEditReque
 		}
 		images = append(images, image)
 	}
-	refs := make([]string, 0, len(images))
-	parentID := ""
+	assets := make([]string, 0, len(images))
 	for _, image := range images {
-		uploaded, uploadErr := a.uploadImage(ctx, cfg, lease, token, image, cfg.BaseURL+"/imagine")
+		uploaded, uploadErr := a.uploadFileV2Direct(ctx, cfg, lease, token, image, cfg.BaseURL+"/imagine", imagineSelfUploadSource, "image_edit_upload")
 		if uploadErr != nil {
 			return nil, uploadErr
 		}
-		if uploaded.URI == "" {
-			return nil, fmt.Errorf("上传图片成功但上游未返回 fileUri")
+		if uploaded.MetadataID == "" {
+			return nil, fmt.Errorf("上传图片成功但上游未返回 fileMetadataId")
 		}
-		refs = append(refs, uploaded.URI)
-		postID, postErr := a.createMediaPost(ctx, cfg, lease, token, "MEDIA_POST_TYPE_IMAGE", uploaded.URI, "")
-		if postErr != nil {
-			return nil, postErr
-		}
-		if parentID == "" {
-			parentID = postID
-		}
+		assets = append(assets, uploaded.MetadataID)
 	}
-	payload := map[string]any{
-		"temporary": true, "modelName": "imagine-image-edit", "message": request.Prompt,
-		"enableImageGeneration": true, "returnImageBytes": false, "returnRawGrokInXaiRequest": false,
-		"enableImageStreaming": true, "imageGenerationCount": max(2, count), "forceConcise": false,
-		"enableSideBySide": true, "sendFinalMetadata": true, "isReasoning": false,
-		"disableTextFollowUps": true, "disableMemory": false, "forceSideBySide": false,
-		"responseMetadata": map[string]any{"modelConfigOverride": map[string]any{"modelMap": map[string]any{"imageEditModel": "imagine", "imageEditModelConfig": map[string]any{"imageReferences": refs, "parentPostId": parentID}}}},
-	}
-	response, err := a.postJSONWithReferer(ctx, cfg, lease, token, cfg.BaseURL+"/rest/app-chat/conversations/new", payload, time.Duration(cfg.ImageTimeoutSeconds)*time.Second, cfg.BaseURL+"/imagine/post/"+parentID)
+	payload := buildImageEditPayload(request.Prompt, assets, ratio)
+	response, err := a.postJSONWithReferer(ctx, cfg, lease, token, cfg.BaseURL+"/rest/app-chat/conversations/new", payload, time.Duration(cfg.ImageTimeoutSeconds)*time.Second, cfg.BaseURL+"/imagine")
 	if err != nil {
 		return nil, err
+	}
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		body, _ := io.ReadAll(io.LimitReader(response.Body, webMediaDiagnosticBodyLimit+1))
+		_ = response.Body.Close()
+		truncated := len(body) > webMediaDiagnosticBodyLimit
+		if truncated {
+			body = body[:webMediaDiagnosticBodyLimit]
+		}
+		upstreamErr := newWebMediaUpstreamError(response.StatusCode, body, truncated)
+		a.logWebMediaUpstreamRejection("image_edit_generate", response, upstreamErr)
+		return nil, upstreamErr
+	}
+	if request.Streaming {
+		reader, writer := io.Pipe()
+		streamCtx, cancel := context.WithCancel(ctx)
+		leaseOwned = false
+		go a.streamImageEdit(streamCtx, writer, response.Body, lease, request.Credential, request.PartialImages, request.Size, ratio)
+		return &provider.Response{StatusCode: http.StatusOK, Status: "200 OK", Header: streamHeaders(), Body: &cancelBody{ReadCloser: reader, cancel: cancel}, QuotaUnits: 1}, nil
 	}
 	defer response.Body.Close()
-	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		body, _ := io.ReadAll(io.LimitReader(response.Body, 1<<20))
-		return &provider.Response{StatusCode: response.StatusCode, Status: response.Status, Header: jsonHeaders(), Body: io.NopCloser(bytes.NewReader(body))}, nil
-	}
 	capture := &boundedCapture{limit: 8 << 20}
-	parsed, err := consumeUpstream(io.TeeReader(response.Body, capture), nil)
-	if err != nil {
-		return nil, err
+	parsed, consumeErr := consumeUpstream(io.TeeReader(response.Body, capture), nil)
+	if consumeErr != nil {
+		return nil, consumeErr
 	}
-	urls := append([]string(nil), parsed.Images...)
+	urls := imageEditResultURLs(&parsed, capture.Bytes())
 	if len(urls) == 0 {
-		urls = extractCapturedImageURLs(capture.Bytes())
+		return jsonProviderResponse(http.StatusBadGateway, map[string]any{"error": map[string]any{
+			"message": "上游未返回可用的编辑图片",
+			"type":    "server_error", "code": "image_edit_incomplete",
+		}}), nil
 	}
-	if len(urls) == 0 {
-		urls = extractMarkdownImages(parsed.Text.String())
-	}
-	if len(urls) == 0 {
-		return nil, fmt.Errorf("图片编辑完成但没有返回图片")
-	}
-	result, err := a.imageResponse(ctx, request.Credential, urls, nil, count, format)
+	result, err := a.imageResponse(ctx, request.Credential, urls, nil, 1, format)
 	if result != nil {
-		result.QuotaUnits = count
+		result.QuotaUnits = 1
 	}
 	return result, err
+}
+
+func buildImageEditPayload(prompt string, assets []string, aspectRatio string) map[string]any {
+	imageToImage := map[string]any{
+		"prompt":      prompt,
+		"inputAssets": assets,
+	}
+	if aspectRatio != "" {
+		imageToImage["aspectRatio"] = aspectRatio
+	}
+	return map[string]any{
+		"modelName": "imagine-image-edit", "message": prompt,
+		"enableImageStreaming": true, "enableSideBySide": true, "sendFinalMetadata": true,
+		"mediaGenInput": map[string]any{"imageToImage": imageToImage},
+	}
+}
+
+func resolveImageEditAspectRatio(aspectRatio, size string) (string, error) {
+	if strings.TrimSpace(aspectRatio) == "" && strings.TrimSpace(size) == "" {
+		return "", nil
+	}
+	return resolveImageAspectRatio(aspectRatio, size)
+}
+
+type imageEditStreamFrame struct {
+	URL       string
+	Progress  int
+	Moderated bool
+}
+
+func parseImageEditStreamFrame(data []byte) (imageEditStreamFrame, bool) {
+	var root map[string]any
+	if json.Unmarshal(data, &root) != nil {
+		return imageEditStreamFrame{}, false
+	}
+	result, _ := root["result"].(map[string]any)
+	response, _ := result["response"].(map[string]any)
+	imageResponse, _ := response["streamingImageGenerationResponse"].(map[string]any)
+	if imageResponse == nil {
+		return imageEditStreamFrame{}, false
+	}
+	rawURL := firstString(imageResponse, "imageUrl", "url")
+	if rawURL == "" {
+		return imageEditStreamFrame{}, false
+	}
+	progress, hasProgress := numberAsInt(imageResponse["progress"])
+	if !hasProgress {
+		if final, _ := imageResponse["isFinal"].(bool); !final {
+			return imageEditStreamFrame{}, false
+		}
+		progress = 100
+	}
+	moderated, _ := imageResponse["moderated"].(bool)
+	return imageEditStreamFrame{URL: absoluteAssetURL(rawURL), Progress: progress, Moderated: moderated}, true
+}
+
+func (a *Adapter) streamImageEdit(
+	ctx context.Context,
+	writer *io.PipeWriter,
+	source io.ReadCloser,
+	lease *egress.Lease,
+	credential account.Credential,
+	partialImages int,
+	size string,
+	aspectRatio string,
+) {
+	defer lease.Release()
+	defer source.Close()
+	createdAt := time.Now().Unix()
+	parsed := parsedChat{}
+	capture := &boundedCapture{limit: 8 << 20}
+	seenPartials := make(map[string]struct{}, partialImages)
+	partialIndex := 0
+	consumeErr := consumeJSONObjects(io.TeeReader(source, capture), 8<<20, func(data []byte) error {
+		if _, _, err := parseUpstreamFrame(data, &parsed); err != nil {
+			return err
+		}
+		frame, ok := parseImageEditStreamFrame(data)
+		if !ok || frame.Moderated || frame.Progress >= 100 || partialIndex >= partialImages {
+			return nil
+		}
+		if _, exists := seenPartials[frame.URL]; exists {
+			return nil
+		}
+		raw, err := a.imageBytes(ctx, credential, imagineImageValue{URL: frame.URL})
+		if err != nil {
+			// partial_images 是尽力而为；预览下载失败不应阻断最终编辑结果。
+			return nil
+		}
+		if err := writeSSE(writer, "image_edit.partial_image", openAIImageEditStreamEvent(
+			"image_edit.partial_image", raw, createdAt, imageEditEventSize(size, aspectRatio), partialIndex,
+		)); err != nil {
+			return err
+		}
+		seenPartials[frame.URL] = struct{}{}
+		partialIndex++
+		return nil
+	})
+	if consumeErr != nil {
+		a.egress.Feedback(context.WithoutCancel(ctx), lease.NodeID, 0, consumeErr)
+		_ = writer.CloseWithError(consumeErr)
+		return
+	}
+	urls := imageEditResultURLs(&parsed, capture.Bytes())
+	if len(urls) == 0 {
+		err := fmt.Errorf("上游未返回可用的编辑图片")
+		a.egress.Feedback(context.WithoutCancel(ctx), lease.NodeID, 0, err)
+		_ = writer.CloseWithError(err)
+		return
+	}
+	raw, err := a.imageBytes(ctx, credential, imagineImageValue{URL: urls[0]})
+	if err != nil {
+		_ = writer.CloseWithError(provider.NewMediaPostProcessingError(provider.MediaPostProcessingDownload, err))
+		return
+	}
+	if err := a.saveStreamImage(ctx, raw); err != nil {
+		_ = writer.CloseWithError(err)
+		return
+	}
+	if err := writeSSE(writer, "image_edit.completed", openAIImageEditStreamEvent(
+		"image_edit.completed", raw, createdAt, imageEditEventSize(size, aspectRatio), 0,
+	)); err != nil {
+		_ = writer.CloseWithError(err)
+		return
+	}
+	a.egress.Feedback(context.WithoutCancel(ctx), lease.NodeID, http.StatusOK, nil)
+	_ = writer.Close()
+}
+
+func openAIImageEditStreamEvent(eventType string, raw []byte, createdAt int64, size string, partialIndex int) map[string]any {
+	value := map[string]any{
+		"type": eventType, "b64_json": base64.StdEncoding.EncodeToString(raw),
+		"created_at": createdAt, "size": size, "quality": "auto",
+		"background": "auto", "output_format": imageOutputFormat(raw),
+	}
+	if eventType == "image_edit.partial_image" {
+		value["partial_image_index"] = partialIndex
+	} else {
+		value["usage"] = map[string]any{
+			"total_tokens": 0, "input_tokens": 0, "output_tokens": 0,
+			"input_tokens_details": map[string]any{"text_tokens": 0, "image_tokens": 0},
+		}
+	}
+	return value
+}
+
+func imageEditEventSize(size, aspectRatio string) string {
+	switch value := strings.ToLower(strings.TrimSpace(size)); value {
+	case "1024x1024", "1024x1536", "1536x1024", "auto":
+		return value
+	}
+	switch strings.ToLower(strings.TrimSpace(aspectRatio)) {
+	case "1:1":
+		return "1024x1024"
+	case "2:3":
+		return "1024x1536"
+	case "3:2":
+		return "1536x1024"
+	default:
+		return "auto"
+	}
+}
+
+func imageEditResultURLs(parsed *parsedChat, captured []byte) []string {
+	values := append([]string(nil), parsed.Images...)
+	if len(values) == 0 {
+		values = extractCapturedImageURLs(captured)
+	}
+	if len(values) == 0 {
+		values = extractMarkdownImages(parsed.Text.String())
+	}
+	result := make([]string, 0, len(values))
+	for _, value := range values {
+		value = absoluteAssetURL(value)
+		if _, moderated := parsed.moderatedImages[value]; moderated || containsString(result, value) {
+			continue
+		}
+		result = append(result, value)
+	}
+	return result
 }
 
 type boundedCapture struct {
@@ -856,56 +1264,149 @@ func appendCapturedImageURL(results *[]string, value string) {
 	}
 }
 
-func (a *Adapter) uploadImage(ctx context.Context, cfg Config, lease *egress.Lease, token string, image provider.ImageInput, referer string) (uploadedFile, error) {
-	payload := map[string]any{"fileName": image.Filename, "fileMimeType": image.MIMEType, "content": base64.StdEncoding.EncodeToString(image.Data)}
-	response, err := a.postJSONWithReferer(ctx, cfg, lease, token, cfg.BaseURL+"/rest/app-chat/upload-file", payload, time.Minute, referer)
+func (a *Adapter) uploadFileV2Direct(ctx context.Context, cfg Config, lease *egress.Lease, token string, file provider.ImageInput, referer, fileSource, stage string) (uploadedFile, error) {
+	body, contentType, err := buildDirectFileUploadBody(file, fileSource)
+	if err != nil {
+		return uploadedFile{}, err
+	}
+	requestCtx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	request, err := http.NewRequestWithContext(requestCtx, http.MethodPost, cfg.BaseURL+"/http/upload-file-v2/direct", bytes.NewReader(body))
+	if err != nil {
+		return uploadedFile{}, err
+	}
+	request.Header = buildHeaders(token, lease, contentType)
+	request.Header.Del("x-xai-request-id")
+	applyAppHeaders(request.Header, cfg.BaseURL, referer)
+	response, err := lease.DoDeferredForbidden(request)
 	if err != nil {
 		return uploadedFile{}, err
 	}
 	defer response.Body.Close()
-	var value struct {
-		FileMetadataID string `json:"fileMetadataId"`
-		FileID         string `json:"fileId"`
-		FileURI        string `json:"fileUri"`
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		responseBody, readErr := io.ReadAll(io.LimitReader(response.Body, webMediaDiagnosticBodyLimit+1))
+		if readErr != nil {
+			return uploadedFile{}, fmt.Errorf("读取 V2 上传文件错误响应: %w", readErr)
+		}
+		truncated := len(responseBody) > webMediaDiagnosticBodyLimit
+		if truncated {
+			responseBody = responseBody[:webMediaDiagnosticBodyLimit]
+		}
+		upstreamErr := newWebMediaUpstreamError(response.StatusCode, responseBody, truncated)
+		if isClearanceRefreshableMediaError(upstreamErr) {
+			lease.InvalidateClearance()
+		}
+		a.logWebMediaUpstreamRejection(stage, response, upstreamErr)
+		return uploadedFile{}, upstreamErr
 	}
-	if response.StatusCode < 200 || response.StatusCode >= 300 || json.NewDecoder(io.LimitReader(response.Body, 2<<20)).Decode(&value) != nil {
-		return uploadedFile{}, fmt.Errorf("上传图片失败或上游响应无效")
+	uploaded, err := decodeDirectFileUploadResponse(io.LimitReader(response.Body, directFileUploadResponseLimit))
+	if err != nil {
+		return uploadedFile{}, err
 	}
-	if value.FileMetadataID == "" {
-		value.FileMetadataID = value.FileID
-	}
-	fileURI := ""
-	if value.FileURI != "" {
-		fileURI = absoluteAssetURL(value.FileURI)
-	}
-	if value.FileMetadataID == "" && fileURI == "" {
-		return uploadedFile{}, fmt.Errorf("上传图片成功但上游未返回文件标识")
-	}
-	return uploadedFile{ID: value.FileMetadataID, URI: fileURI}, nil
+	return uploaded, nil
 }
 
-func (a *Adapter) createMediaPost(ctx context.Context, cfg Config, lease *egress.Lease, token, mediaType, mediaURL, prompt string) (string, error) {
-	payload := map[string]any{"mediaType": mediaType}
-	if mediaURL != "" {
-		payload["mediaUrl"] = mediaURL
-	}
-	if prompt != "" {
-		payload["prompt"] = prompt
-	}
-	response, err := a.postJSON(ctx, cfg, lease, token, cfg.BaseURL+"/rest/media/post/create", payload, time.Minute)
+func buildDirectFileUploadBody(file provider.ImageInput, fileSource string) ([]byte, string, error) {
+	var body bytes.Buffer
+	writer := multipart.NewWriter(&body)
+	header := make(textproto.MIMEHeader)
+	header.Set("Content-Disposition", fmt.Sprintf(`form-data; name="file"; filename="%s"`, browserMultipartFilename(file.Filename)))
+	header.Set("Content-Type", file.MIMEType)
+	part, err := writer.CreatePart(header)
 	if err != nil {
-		return "", err
+		return nil, "", err
 	}
-	defer response.Body.Close()
+	if _, err := part.Write(file.Data); err != nil {
+		return nil, "", err
+	}
+	if fileSource != "" {
+		if err := writer.WriteField("file_source", fileSource); err != nil {
+			return nil, "", err
+		}
+	}
+	if err := writer.Close(); err != nil {
+		return nil, "", err
+	}
+	return body.Bytes(), writer.FormDataContentType(), nil
+}
+
+func browserMultipartFilename(value string) string {
+	value = strings.Map(func(character rune) rune {
+		switch {
+		case character == '\r' || character == '\n':
+			return -1
+		case character < 0x20 || character == 0x7f:
+			return '_'
+		default:
+			return character
+		}
+	}, value)
+	if strings.TrimSpace(value) == "" {
+		value = "upload.bin"
+	}
+	return strings.NewReplacer("\\", "\\\\", `"`, `\"`).Replace(value)
+}
+
+func decodeDirectFileUploadResponse(source io.Reader) (uploadedFile, error) {
 	var value struct {
-		Post struct {
-			ID string `json:"id"`
-		} `json:"post"`
+		UploadID      string          `json:"uploadId"`
+		TerminalError json.RawMessage `json:"terminalError"`
+		FileMetadata  struct {
+			ID      string `json:"fileMetadataId"`
+			FileID  string `json:"fileId"`
+			FileURI string `json:"fileUri"`
+		} `json:"fileMetadata"`
 	}
-	if response.StatusCode < 200 || response.StatusCode >= 300 || json.NewDecoder(io.LimitReader(response.Body, 2<<20)).Decode(&value) != nil || value.Post.ID == "" {
-		return "", fmt.Errorf("创建媒体 Post 失败")
+	if err := json.NewDecoder(source).Decode(&value); err != nil {
+		return uploadedFile{}, fmt.Errorf("V2 上传文件响应无效: %w", err)
 	}
-	return value.Post.ID, nil
+	if directFileUploadTerminalError(value.TerminalError) {
+		return uploadedFile{}, errors.New("V2 上传文件被上游拒绝")
+	}
+	metadataID := strings.TrimSpace(value.FileMetadata.ID)
+	fileID := metadataID
+	if fileID == "" {
+		fileID = strings.TrimSpace(value.FileMetadata.FileID)
+	}
+	if fileID == "" {
+		// Some successful uploads complete asynchronously and only expose the
+		// upload task ID. Gateway accepts it as the file reference; prefer the
+		// browser's fileMetadataId whenever it is already available.
+		fileID = strings.TrimSpace(value.UploadID)
+	}
+	fileURI := ""
+	if value.FileMetadata.FileURI != "" {
+		fileURI = absoluteAssetURL(value.FileMetadata.FileURI)
+	}
+	if fileID == "" && fileURI == "" {
+		return uploadedFile{}, fmt.Errorf("V2 上传文件成功但上游未返回完整文件标识")
+	}
+	return uploadedFile{ID: fileID, MetadataID: metadataID, URI: fileURI}, nil
+}
+
+func directFileUploadTerminalError(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) || bytes.Equal(trimmed, []byte("false")) || bytes.Equal(trimmed, []byte("0")) {
+		return false
+	}
+	var value any
+	if json.Unmarshal(trimmed, &value) != nil {
+		return true
+	}
+	switch typed := value.(type) {
+	case string:
+		return strings.TrimSpace(typed) != ""
+	case map[string]any:
+		return len(typed) != 0
+	case []any:
+		return len(typed) != 0
+	case bool:
+		return typed
+	case float64:
+		return typed != 0
+	default:
+		return value != nil
+	}
 }
 
 func (a *Adapter) postJSON(ctx context.Context, cfg Config, lease *egress.Lease, token, endpoint string, payload any, timeout time.Duration) (*http.Response, error) {
@@ -924,18 +1425,46 @@ func (a *Adapter) postJSONWithReferer(ctx context.Context, cfg Config, lease *eg
 		request.Header = buildHeaders(token, lease, "application/json")
 		applyAppHeaders(request.Header, cfg.BaseURL, referer)
 		a.applySignedStatsig(requestCtx, request, token, lease)
-		response, err := lease.Do(request)
+		response, err := lease.DoDeferredForbidden(request)
 		if err != nil {
 			cancel()
 			return nil, err
 		}
 		if response.StatusCode == http.StatusForbidden {
-			if attempt == 0 && a.invalidateSignedStatsig(http.MethodPost, endpoint) {
-				_ = response.Body.Close()
-				cancel()
-				continue
+			body, readErr := io.ReadAll(io.LimitReader(response.Body, webMediaDiagnosticBodyLimit+1))
+			_ = response.Body.Close()
+			cancel()
+			if readErr != nil {
+				return nil, fmt.Errorf("读取 Grok Web 403 响应: %w", readErr)
 			}
-			a.egress.Feedback(context.WithoutCancel(ctx), lease.NodeID, http.StatusForbidden, nil)
+			truncated := len(body) > webMediaDiagnosticBodyLimit
+			if truncated {
+				body = body[:webMediaDiagnosticBodyLimit]
+			}
+			upstreamErr := newWebMediaUpstreamError(response.StatusCode, body, truncated)
+			response.Body = io.NopCloser(bytes.NewReader(body))
+			response.ContentLength = int64(len(body))
+			if isClearanceRefreshableMediaError(upstreamErr) {
+				lease.InvalidateClearance()
+				_ = a.invalidateSignedStatsig(http.MethodPost, endpoint)
+				return response, nil
+			}
+			// Code 7 is the application-layer equivalent of reloading the Grok
+			// page: refresh only the path-bound Statsig signature and replay the
+			// explicitly rejected POST once. It is not a Cloudflare challenge, so
+			// the current Clearance lease remains valid.
+			if isStatsigRefreshableMediaError(upstreamErr, body) {
+				if attempt == 0 && a.invalidateSignedStatsig(http.MethodPost, endpoint) {
+					continue
+				}
+				return response, nil
+			}
+			// Remaining structured JSON responses are application policy decisions.
+			// They must not invalidate Clearance, affect egress health, or be replayed.
+			if upstreamErr.bodyKind == "json" || attempt > 0 || !a.invalidateSignedStatsig(http.MethodPost, endpoint) {
+				return response, nil
+			}
+			continue
 		}
 		response.Body = &cancelBody{ReadCloser: response.Body, cancel: cancel}
 		return response, nil
@@ -1009,7 +1538,7 @@ func (a *Adapter) imageBytes(ctx context.Context, credential account.Credential,
 	return a.downloadImage(ctx, credential, image.URL)
 }
 
-func (a *Adapter) streamImagineImages(ctx context.Context, writer *io.PipeWriter, connection *websocket.Conn, lease *egress.Lease, credential account.Credential, streamID string, count int, format, ratio, resolution string, modelConfig imagineModelConfig) {
+func (a *Adapter) streamImagineImages(ctx context.Context, writer *io.PipeWriter, connection *websocket.Conn, lease *egress.Lease, credential account.Credential, count, partialImages int, modelConfig imagineModelConfig, requestID ...string) {
 	defer lease.Release()
 	defer connection.Close()
 	done := make(chan struct{})
@@ -1021,17 +1550,9 @@ func (a *Adapter) streamImagineImages(ctx context.Context, writer *io.PipeWriter
 		case <-done:
 		}
 	}()
-	createdAt := time.Now().Unix()
-	if err := writeSSE(writer, "image_generation.started", map[string]any{
-		"type": "image_generation.started", "id": streamID, "object": "image_generation",
-		"created": createdAt, "model": "grok-imagine-image-quality", "status": "in_progress",
-		"n": count, "aspect_ratio": ratio, "resolution": strings.ToLower(strings.TrimSpace(resolution)),
-	}); err != nil {
-		_ = writer.CloseWithError(err)
-		return
-	}
-	collector := newImagineCollector()
+	collector := newImagineCollector(requestID...)
 	emitted := 0
+	partialIndex := 0
 	for emitted < count {
 		messageType, data, readErr := connection.ReadMessage()
 		if readErr != nil {
@@ -1040,7 +1561,6 @@ func (a *Adapter) streamImagineImages(ctx context.Context, writer *io.PipeWriter
 				return
 			}
 			a.egress.Feedback(context.WithoutCancel(ctx), lease.NodeID, 0, readErr)
-			writeImagineStreamFailure(writer, streamID, "upstream_stream_error", "图片生成流意外中断")
 			_ = writer.CloseWithError(readErr)
 			return
 		}
@@ -1054,57 +1574,96 @@ func (a *Adapter) streamImagineImages(ctx context.Context, writer *io.PipeWriter
 		if message["type"] == "error" {
 			upstreamErr := fmt.Errorf("Imagine WebSocket 返回错误")
 			a.egress.Feedback(context.WithoutCancel(ctx), lease.NodeID, 0, upstreamErr)
-			writeImagineStreamFailure(writer, streamID, "upstream_error", "上游图片生成失败")
 			_ = writer.CloseWithError(upstreamErr)
 			return
 		}
 		collector.Accept(message)
+		if partialImages > 0 {
+			for _, image := range collector.ReadyPreviews() {
+				if partialIndex >= partialImages {
+					continue
+				}
+				raw, err := a.imageBytes(ctx, credential, image)
+				if err != nil {
+					if ctx.Err() != nil {
+						_ = writer.CloseWithError(ctx.Err())
+						return
+					}
+					continue
+				}
+				if err := writeSSE(writer, "image_generation.partial_image", openAIImageStreamEvent("image_generation.partial_image", image, raw, partialIndex)); err != nil {
+					_ = writer.CloseWithError(err)
+					return
+				}
+				partialIndex++
+			}
+		}
 		for _, image := range collector.ReadyImages() {
 			if emitted >= count {
 				break
 			}
-			item, err := a.imageDataItem(ctx, credential, image, format)
+			raw, err := a.imageBytes(ctx, credential, image)
 			if err != nil {
-				writeImagineStreamFailure(writer, streamID, "image_output_error", "图片结果处理失败")
 				_ = writer.CloseWithError(err)
 				return
 			}
-			if err := writeSSE(writer, "image_generation.image.completed", map[string]any{
-				"type": "image_generation.image.completed", "id": streamID,
-				"index": emitted, "image": item,
-			}); err != nil {
+			if err := a.saveStreamImage(ctx, raw); err != nil {
+				_ = writer.CloseWithError(err)
+				return
+			}
+			if err := writeSSE(writer, "image_generation.completed", openAIImageStreamEvent("image_generation.completed", image, raw, 0)); err != nil {
 				_ = writer.CloseWithError(err)
 				return
 			}
 			emitted++
 		}
-		if collector.Done(modelConfig.NativeBatchSize) && emitted < count {
+		if collector.Done(modelConfig.ExpectedCount) && emitted < count {
 			incompleteErr := fmt.Errorf("上游仅返回 %d/%d 张可用图片", emitted, count)
-			writeImagineStreamFailure(writer, streamID, "image_generation_incomplete", incompleteErr.Error())
 			_ = writer.CloseWithError(incompleteErr)
 			return
 		}
 	}
 	a.egress.Feedback(context.WithoutCancel(ctx), lease.NodeID, http.StatusOK, nil)
-	if err := writeSSE(writer, "image_generation.completed", map[string]any{
-		"type": "image_generation.completed", "id": streamID, "object": "image_generation",
-		"created": createdAt, "model": "grok-imagine-image-quality", "status": "completed", "n": emitted,
-	}); err != nil {
-		_ = writer.CloseWithError(err)
-		return
-	}
-	if _, err := io.WriteString(writer, "data: [DONE]\n\n"); err != nil {
-		_ = writer.CloseWithError(err)
-		return
-	}
 	_ = writer.Close()
 }
 
-func writeImagineStreamFailure(writer io.Writer, streamID, code, message string) {
-	_ = writeSSE(writer, "image_generation.failed", map[string]any{
-		"type": "image_generation.failed", "id": streamID, "status": "failed",
-		"error": map[string]any{"code": code, "message": message},
-	})
+func openAIImageStreamEvent(eventType string, image imagineImageValue, raw []byte, partialIndex int) map[string]any {
+	width, height := image.Width, image.Height
+	size := "auto"
+	if width > 0 && height > 0 {
+		size = fmt.Sprintf("%dx%d", width, height)
+	}
+	value := map[string]any{
+		"type": eventType, "b64_json": base64.StdEncoding.EncodeToString(raw),
+		"created_at": time.Now().Unix(), "size": size, "quality": "auto",
+		"background": "auto", "output_format": imageOutputFormat(raw),
+	}
+	if eventType == "image_generation.partial_image" {
+		value["partial_image_index"] = partialIndex
+	}
+	return value
+}
+
+func imageOutputFormat(raw []byte) string {
+	mimeType := http.DetectContentType(raw)
+	switch mimeType {
+	case "image/png":
+		return "png"
+	case "image/webp":
+		return "webp"
+	default:
+		return "jpeg"
+	}
+}
+
+func (a *Adapter) saveStreamImage(ctx context.Context, raw []byte) error {
+	if a.assets == nil {
+		return provider.NewMediaPostProcessingError(provider.MediaPostProcessingStorage, fmt.Errorf("图片媒体存储未配置"))
+	}
+	if _, err := a.saveImageWithRetry(ctx, raw); err != nil {
+		return provider.NewMediaPostProcessingError(provider.MediaPostProcessingStorage, err)
+	}
+	return nil
 }
 
 func (a *Adapter) downloadImage(ctx context.Context, credential account.Credential, rawURL string) ([]byte, error) {
@@ -1120,7 +1679,7 @@ func (a *Adapter) downloadImage(ctx context.Context, credential account.Credenti
 	defer cancel()
 	var lastErr error
 	for attempt := 0; attempt < mediaOutputAttempts; attempt++ {
-		raw, retryable, attemptErr := a.downloadImageAttempt(downloadCtx, credential.ID, token, parsed.String())
+		raw, retryable, attemptErr := a.downloadImageAttempt(downloadCtx, credential, token, parsed.String())
 		if attemptErr == nil {
 			return raw, nil
 		}
@@ -1136,8 +1695,8 @@ func (a *Adapter) downloadImage(ctx context.Context, credential account.Credenti
 }
 
 // downloadImageAttempt 每次沿用同一账号，只允许出口管理器重新选择资源节点。
-func (a *Adapter) downloadImageAttempt(ctx context.Context, accountID uint64, token, rawURL string) ([]byte, bool, error) {
-	lease, err := a.egress.Acquire(ctx, domainegress.ScopeWebAsset, fmt.Sprintf("%d", accountID))
+func (a *Adapter) downloadImageAttempt(ctx context.Context, credential account.Credential, token, rawURL string) ([]byte, bool, error) {
+	lease, err := a.egress.AcquireCredential(ctx, domainegress.ScopeWebAsset, credential)
 	if err != nil {
 		return nil, true, err
 	}
@@ -1219,7 +1778,14 @@ func imagineURL(baseURL string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	value.Scheme = "wss"
+	switch value.Scheme {
+	case "https":
+		value.Scheme = "wss"
+	case "http":
+		value.Scheme = "ws"
+	default:
+		return "", fmt.Errorf("Grok Web Base URL 协议无效")
+	}
 	value.Path = "/ws/imagine/listen"
 	value.RawQuery = ""
 	return value.String(), nil

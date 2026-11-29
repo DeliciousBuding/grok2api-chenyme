@@ -34,19 +34,25 @@ func (i responsesToolIdentity) key() string {
 
 // responsesToolCompatibility 保存一次请求内的工具别名和响应恢复状态；实例不得跨请求复用。
 type responsesToolCompatibility struct {
-	aliases           map[string]responsesToolIdentity
-	identityAliases   map[string]string
-	visibleTools      []any
-	deferredSurfaces  []string
-	clientSearchTool  map[string]any
-	clientSearchParam string
-	streamCalls       map[string]*responsesStreamCall
-	legacyLocalShell  bool
-	nativeShell       bool
-	webSearchDisabled bool
-	warnings          []string
-	warningSet        map[string]struct{}
-	changed           bool
+	aliases             map[string]responsesToolIdentity
+	identityAliases     map[string]string
+	functionSchemas     map[string]any
+	visibleTools        []any
+	deferredSurfaces    []string
+	clientSearchTool    map[string]any
+	clientSearchParam   string
+	serverSearchEager   bool
+	streamCalls         map[string]*responsesStreamCall
+	streamArgumentBytes int
+	streamSequenceNext  int64
+	streamSequenceSet   bool
+	legacyLocalShell    bool
+	nativeShell         bool
+	webSearchDisabled   bool
+	compactionRequested bool
+	warnings            []string
+	warningSet          map[string]struct{}
+	changed             bool
 }
 
 // responsesRequestError 表示可直接映射为 OpenAI 错误结构的 Provider 请求错误。
@@ -62,6 +68,7 @@ func newResponsesToolCompatibility() *responsesToolCompatibility {
 	return &responsesToolCompatibility{
 		aliases:         make(map[string]responsesToolIdentity),
 		identityAliases: make(map[string]string),
+		functionSchemas: make(map[string]any),
 		streamCalls:     make(map[string]*responsesStreamCall),
 		warningSet:      make(map[string]struct{}),
 	}
@@ -83,6 +90,21 @@ func (c *responsesToolCompatibility) alias(identity responsesToolIdentity) strin
 			separator = ""
 		}
 		base = identity.Namespace + separator + identity.Name
+	}
+	return c.aliasWithBase(identity, base)
+}
+
+func (c *responsesToolCompatibility) functionAlias(identity responsesToolIdentity) string {
+	if identity.Kind == responsesFunctionTool && identity.Namespace == "" && strings.EqualFold(identity.Name, "view_image") {
+		return c.aliasWithBase(identity, "grok2api_view_image")
+	}
+	return c.alias(identity)
+}
+
+func (c *responsesToolCompatibility) aliasWithBase(identity responsesToolIdentity, base string) string {
+	key := identity.key()
+	if alias, exists := c.identityAliases[key]; exists {
+		return alias
 	}
 	alias := truncateToolAlias(base, key)
 	if existing, collision := c.aliases[alias]; collision && existing.key() != key {

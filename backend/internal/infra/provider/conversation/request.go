@@ -8,9 +8,10 @@ import (
 )
 
 const (
-	OperationResponses = "responses"
-	OperationChat      = "chat"
-	OperationMessages  = "messages"
+	OperationResponses  = "responses"
+	OperationCompaction = "compaction"
+	OperationChat       = "chat"
+	OperationMessages   = "messages"
 )
 
 // ConvertRequest 将下游对话协议转换为 Responses 请求，作为 Provider 的统一上游协议。
@@ -21,12 +22,22 @@ func ConvertRequest(body []byte, model, operation string) ([]byte, error) {
 
 // ConvertRequestWithOptions 同时返回下游协议特有的响应语义，供 JSON/SSE 转换阶段使用。
 func ConvertRequestWithOptions(body []byte, model, operation string) ([]byte, ResponseOptions, error) {
+	return convertRequestWithReasoningReplay(body, model, operation, nil, "")
+}
+
+// ConvertRequestWithReasoningReplay is used by providers that can establish a
+// trusted client-session scope. It keeps the public conversion path stateless
+// when no such scope is available.
+func ConvertRequestWithReasoningReplay(body []byte, model, operation string, cache *ReasoningCache, scope string) ([]byte, ResponseOptions, error) {
+	return convertRequestWithReasoningReplay(body, model, operation, cache, scope)
+}
+
+func convertRequestWithReasoningReplay(body []byte, model, operation string, cache *ReasoningCache, scope string) ([]byte, ResponseOptions, error) {
 	switch operation {
 	case OperationChat:
-		converted, err := convertChatRequest(body, model)
-		return converted, ResponseOptions{}, err
+		return convertChatRequestWithReasoningReplay(body, model, cache, scope)
 	case OperationMessages:
-		return convertMessagesRequest(body, model)
+		return convertMessagesRequestWithReasoningReplay(body, model, cache, scope)
 	default:
 		converted, err := replaceModel(body, model)
 		return converted, ResponseOptions{}, err

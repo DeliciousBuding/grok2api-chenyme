@@ -7,7 +7,13 @@ import (
 	"strings"
 )
 
+const anthropicBillingHeaderPrefix = "x-anthropic-billing-header: "
+
 func convertMessagesRequest(body []byte, model string) ([]byte, ResponseOptions, error) {
+	return convertMessagesRequestWithReasoningReplay(body, model, nil, "")
+}
+
+func convertMessagesRequestWithReasoningReplay(body []byte, model string, cache *ReasoningCache, scope string) ([]byte, ResponseOptions, error) {
 	var request anthropicRequest
 	if err := json.Unmarshal(body, &request); err != nil {
 		return nil, ResponseOptions{}, fmt.Errorf("解析 Messages 请求: %w", err)
@@ -28,20 +34,33 @@ func convertMessagesRequest(body []byte, model string) ([]byte, ResponseOptions,
 			return nil, ResponseOptions{}, fmt.Errorf("stop_sequences[%d] 不能为空", index)
 		}
 	}
-	if !isEmptyJSON(request.TopK) {
-		return nil, ResponseOptions{}, errors.New("Messages top_k 无法等价映射到 Responses API")
-	}
 	thinkingEnabled := false
+	reasoningEffort := ""
+	reasoningEffortSet := false
 	if request.Thinking != nil {
 		switch request.Thinking.Type {
-		case "", "disabled":
+		case "":
+		case "disabled":
+			reasoningEffort = "none"
+			reasoningEffortSet = true
 		case "enabled", "adaptive":
 			thinkingEnabled = true
 		default:
 			return nil, ResponseOptions{}, fmt.Errorf("不支持 thinking.type=%q", request.Thinking.Type)
 		}
 	}
-	input, inlineInstructions, err := convertAnthropicMessages(request.Messages, anthropicDeclaredToolNames(request.Tools))
+	// Hosted web search has a separate server-side history contract.  The
+	// gateway deliberately does not bridge opaque reasoning for these turns
+	// (see the adapter's web-search isolation below), so disable the bridge
+	// before converting messages rather than trying to remove an already
+	// injected item afterwards.
+	hasWebSearchTool := hasAnthropicWebSearchTool(request.Tools)
+	webSearchEnabled := hasWebSearchTool && (request.ToolChoice == nil || !strings.EqualFold(strings.TrimSpace(request.ToolChoice.Type), "none"))
+	replayCache, replayScope := cache, scope
+	if webSearchEnabled {
+		replayCache, replayScope = nil, ""
+	}
+	input, inlineInstructions, err := convertAnthropicMessagesWithReasoningReplay(request.Messages, anthropicDeclaredToolNames(request.Tools), replayCache, replayScope)
 	if err != nil {
 		return nil, ResponseOptions{}, err
 	}
@@ -75,20 +94,28 @@ func convertMessagesRequest(body []byte, model string) ([]byte, ResponseOptions,
 		}
 		target["text"] = map[string]any{"format": map[string]any{"type": "json_schema", "name": "anthropic_output", "schema": request.OutputConfig.Format.Schema}}
 	}
+	webSearchRequired := webSearchEnabled && anthropicWebSearchRequired(request.Tools, request.ToolChoice)
+	webSearchQuery := ""
+	if webSearchEnabled {
+		webSearchQuery = anthropicWebSearchQuery(request.Messages)
+	}
 	if thinkingEnabled {
 		effort := anthropicThinkingEffort(request.Thinking.BudgetTokens)
+		if request.Thinking.Effort != "" {
+			effort = request.Thinking.Effort
+		}
 		if request.OutputConfig != nil && request.OutputConfig.Effort != "" {
 			effort = request.OutputConfig.Effort
 		}
+		// Every grok-build wire tier passes through; the Build normalizer folds
+		// tiers the selected model's catalog menu does not offer.
 		switch effort {
-		case "minimal":
-			effort = "low"
-		case "max", "xhigh":
-			effort = "high"
-		case "low", "medium", "high":
+		case "minimal", "low", "medium", "high", "xhigh", "max":
 		default:
 			return nil, ResponseOptions{}, fmt.Errorf("不支持 output_config.effort=%q", effort)
 		}
+		reasoningEffort = effort
+		reasoningEffortSet = true
 		target["reasoning"] = map[string]any{"effort": effort, "summary": "detailed"}
 		target["include"] = []any{"reasoning.encrypted_content"}
 	}
@@ -108,7 +135,7 @@ func convertMessagesRequest(body []byte, model string) ([]byte, ResponseOptions,
 		target["tools"] = append(existing, servers...)
 	}
 	if request.ToolChoice != nil {
-		choice, parallel, err := convertAnthropicToolChoice(*request.ToolChoice)
+		choice, parallel, err := convertAnthropicToolChoice(*request.ToolChoice, hasWebSearchTool)
 		if err != nil {
 			return nil, ResponseOptions{}, err
 		}
@@ -117,9 +144,14 @@ func convertMessagesRequest(body []byte, model string) ([]byte, ResponseOptions,
 	}
 	converted, err := json.Marshal(target)
 	return converted, ResponseOptions{
-		AnthropicThinking: thinkingEnabled,
-		StopSequences:     append([]string(nil), request.StopSequences...),
-	}, err
+		AnthropicThinking:          thinkingEnabled,
+		ReasoningEffort:            reasoningEffort,
+		ReasoningEffortSet:         reasoningEffortSet,
+		AnthropicWebSearch:         webSearchEnabled,
+		AnthropicWebSearchRequired: webSearchRequired,
+		AnthropicWebSearchQuery:    webSearchQuery,
+		StopSequences:              append([]string(nil), request.StopSequences...),
+	}.WithReasoningReplay(replayCache, replayScope), err
 }
 
 type anthropicRequest struct {
@@ -134,6 +166,7 @@ type anthropicRequest struct {
 	Metadata      map[string]any     `json:"metadata"`
 	Thinking      *struct {
 		Type         string `json:"type"`
+		Effort       string `json:"effort"`
 		BudgetTokens int    `json:"budget_tokens"`
 	} `json:"thinking"`
 	TopK         json.RawMessage      `json:"top_k"`
@@ -161,10 +194,32 @@ type anthropicToolChoice struct {
 }
 
 func convertAnthropicMessages(messages []anthropicMessage, declaredTools map[string]struct{}) ([]any, []string, error) {
+	return convertAnthropicMessagesWithReasoningReplay(messages, declaredTools, nil, "")
+}
+
+func convertAnthropicMessagesWithReasoningReplay(messages []anthropicMessage, declaredTools map[string]struct{}, cache *ReasoningCache, scope string) ([]any, []string, error) {
 	input := make([]any, 0, len(messages))
 	instructions := make([]string, 0)
 	pendingCalls := make(map[string]struct{})
 	usedCalls := make(map[string]struct{})
+	serverSearches := make(map[string]map[string]any)
+	seenReasoningIDs := make(map[string]struct{})
+	seenReasoningEncrypted := make(map[string]struct{})
+	// A client is allowed to preserve an Anthropic thinking block in a
+	// different order from the tool_use block.  Pre-scan explicit signatures so
+	// a cached bridge item is not emitted first and then duplicated when that
+	// explicit block is encountered later in the same history.
+	explicitReasoningEncrypted := anthropicExplicitReasoningProofs(messages)
+	appendCachedReasoning := func(item responseItem) {
+		if item.ID == "" || item.Encrypted == "" || reasoningAlreadyEmitted(seenReasoningIDs, seenReasoningEncrypted, item) {
+			return
+		}
+		if _, exists := explicitReasoningEncrypted[strings.TrimSpace(item.Encrypted)]; exists {
+			return
+		}
+		input = append(input, reasoningInputItem(item))
+		markReasoningEmitted(seenReasoningIDs, seenReasoningEncrypted, item)
+	}
 	for messageIndex, message := range messages {
 		role := strings.ToLower(strings.TrimSpace(message.Role))
 		if role == "system" || role == "developer" {
@@ -247,6 +302,11 @@ func convertAnthropicMessages(messages []anthropicMessage, declaredTools map[str
 					return nil, nil, fmt.Errorf("%s 包含重复 tool_use id %q", path, value.ID)
 				}
 				arguments, _ := json.Marshal(value.Input)
+				if cache != nil && strings.TrimSpace(scope) != "" {
+					if reasoning, found := cache.GetScoped(scope, value.ID); found && reasoning.ID != "" && reasoning.Encrypted != "" {
+						appendCachedReasoning(reasoning)
+					}
+				}
 				input = append(input, map[string]any{"type": "function_call", "call_id": value.ID, "name": value.Name, "arguments": string(arguments)})
 				pendingCalls[value.ID] = struct{}{}
 				usedCalls[value.ID] = struct{}{}
@@ -291,6 +351,7 @@ func convertAnthropicMessages(messages []anthropicMessage, declaredTools map[str
 					item["encrypted_content"] = signature
 				}
 				input = append(input, item)
+				markReasoningEmitted(seenReasoningIDs, seenReasoningEncrypted, responseItem{Encrypted: signature})
 			case "redacted_thinking":
 				if role != "assistant" {
 					return nil, nil, fmt.Errorf("%s redacted_thinking 只允许出现在 assistant 消息", path)
@@ -300,7 +361,42 @@ func convertAnthropicMessages(messages []anthropicMessage, declaredTools map[str
 				if json.Unmarshal(block["data"], &data) != nil || data == "" {
 					return nil, nil, fmt.Errorf("%s.data 无效", path)
 				}
-				input = append(input, map[string]any{"type": "reasoning", "encrypted_content": data})
+				// Grok Build requires summary to exist whenever encrypted_content is replayed.
+				// An empty array is the canonical Anthropic redacted_thinking representation.
+				input = append(input, map[string]any{"type": "reasoning", "summary": []any{}, "encrypted_content": data})
+				markReasoningEmitted(seenReasoningIDs, seenReasoningEncrypted, responseItem{Encrypted: data})
+			case "server_tool_use":
+				if role != "assistant" {
+					continue
+				}
+				var value struct {
+					ID    string         `json:"id"`
+					Name  string         `json:"name"`
+					Input map[string]any `json:"input"`
+				}
+				encoded, _ := json.Marshal(block)
+				if json.Unmarshal(encoded, &value) != nil || value.Name != "web_search" || strings.TrimSpace(value.ID) == "" {
+					continue
+				}
+				flushMessage()
+				query, _ := value.Input["query"].(string)
+				call := map[string]any{
+					"type": "web_search_call", "id": value.ID, "status": "completed",
+					"action": map[string]any{"type": "search", "query": query},
+				}
+				serverSearches[value.ID] = call
+				input = append(input, call)
+			case "web_search_tool_result":
+				if role != "assistant" {
+					continue
+				}
+				var toolUseID string
+				_ = json.Unmarshal(block["tool_use_id"], &toolUseID)
+				call := serverSearches[strings.TrimSpace(toolUseID)]
+				if call == nil {
+					continue
+				}
+				applyAnthropicWebSearchResult(call, block["content"])
 			default:
 				return nil, nil, fmt.Errorf("当前不支持 Anthropic content.type=%q", typeName)
 			}
@@ -316,12 +412,67 @@ func convertAnthropicMessages(messages []anthropicMessage, declaredTools map[str
 	return input, instructions, nil
 }
 
+func anthropicExplicitReasoningProofs(messages []anthropicMessage) map[string]struct{} {
+	proofs := make(map[string]struct{})
+	for _, message := range messages {
+		if !strings.EqualFold(strings.TrimSpace(message.Role), "assistant") {
+			continue
+		}
+		var blocks []map[string]json.RawMessage
+		if json.Unmarshal(message.Content, &blocks) != nil {
+			continue
+		}
+		for _, block := range blocks {
+			var typeName string
+			_ = json.Unmarshal(block["type"], &typeName)
+			var proof string
+			switch typeName {
+			case "thinking":
+				_ = json.Unmarshal(block["signature"], &proof)
+			case "redacted_thinking":
+				_ = json.Unmarshal(block["data"], &proof)
+			}
+			if proof = strings.TrimSpace(proof); proof != "" {
+				proofs[proof] = struct{}{}
+			}
+		}
+	}
+	return proofs
+}
+
+func applyAnthropicWebSearchResult(call map[string]any, raw json.RawMessage) {
+	var results []map[string]any
+	if json.Unmarshal(raw, &results) == nil {
+		sources := make([]any, 0, len(results))
+		for _, result := range results {
+			if result["type"] != "web_search_result" {
+				continue
+			}
+			url, _ := result["url"].(string)
+			if strings.TrimSpace(url) != "" {
+				sources = append(sources, map[string]any{"type": "url", "url": strings.TrimSpace(url)})
+			}
+		}
+		if action, ok := call["action"].(map[string]any); ok && len(sources) > 0 {
+			action["sources"] = sources
+		}
+		return
+	}
+	var result map[string]any
+	if json.Unmarshal(raw, &result) == nil && result["type"] == "web_search_tool_result_error" {
+		call["status"] = "failed"
+	}
+}
+
 func anthropicSystemText(raw json.RawMessage) (string, error) {
 	if isEmptyJSON(raw) {
 		return "", nil
 	}
 	var text string
 	if json.Unmarshal(raw, &text) == nil {
+		if isAnthropicBillingHeaderText(text) {
+			return "", nil
+		}
 		return text, nil
 	}
 	var blocks []struct {
@@ -336,9 +487,18 @@ func anthropicSystemText(raw json.RawMessage) (string, error) {
 		if block.Type != "text" {
 			return "", fmt.Errorf("system 不支持 type=%q", block.Type)
 		}
+		// Claude Code identity blocks may carry a per-request cch fingerprint and are not model instructions.
+		// Keeping them during Build conversion changes the cache prefix each turn and reduces cache hits.
+		if isAnthropicBillingHeaderText(block.Text) {
+			continue
+		}
 		parts = append(parts, block.Text)
 	}
 	return strings.Join(parts, "\n\n"), nil
+}
+
+func isAnthropicBillingHeaderText(text string) bool {
+	return strings.HasPrefix(strings.TrimLeft(text, " \t\r\n"), anthropicBillingHeaderPrefix)
 }
 
 func anthropicImageURL(raw json.RawMessage) (string, error) {
@@ -436,7 +596,7 @@ func anthropicToolResult(raw json.RawMessage, declaredTools map[string]struct{})
 			if err != nil {
 				return nil, err
 			}
-			parts = append(parts, map[string]any{"type": "input_image", "image_url": imageURL})
+			parts = append(parts, map[string]any{"type": "input_image", "detail": "auto", "image_url": imageURL})
 		case "document":
 			document, err := anthropicDocument(block)
 			if err != nil {
@@ -452,8 +612,8 @@ func anthropicToolResult(raw json.RawMessage, declaredTools map[string]struct{})
 			if _, exists := declaredTools[toolName]; !exists {
 				return nil, fmt.Errorf("tool_reference 引用了未声明的工具 %q", toolName)
 			}
-			// Responses 没有 Anthropic tool_reference 内容块。Messages 请求中的全部
-			// 工具定义已发送给上游，因此用确定性的结果文本保留“搜索命中”语义。
+			// Responses has no Anthropic tool_reference content block. All tool definitions from Messages
+			// have already been sent upstream, so deterministic result text preserves the search-hit meaning.
 			parts = append(parts, map[string]any{
 				"type": "input_text",
 				"text": fmt.Sprintf("Tool search matched declared tool %q; its definition is available in this request.", toolName),
@@ -527,34 +687,133 @@ func convertAnthropicTools(tools []map[string]json.RawMessage) ([]any, error) {
 	return result, nil
 }
 
+func hasAnthropicWebSearchTool(tools []map[string]json.RawMessage) bool {
+	for _, tool := range tools {
+		var typeName string
+		_ = json.Unmarshal(tool["type"], &typeName)
+		if strings.HasPrefix(typeName, "web_search_") {
+			return true
+		}
+	}
+	return false
+}
+
+func anthropicWebSearchRequired(tools []map[string]json.RawMessage, choice *anthropicToolChoice) bool {
+	if choice == nil {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(choice.Type)) {
+	case "tool":
+		return strings.EqualFold(strings.TrimSpace(choice.Name), "web_search")
+	case "any":
+		return len(tools) == 1 && hasAnthropicWebSearchTool(tools)
+	default:
+		return false
+	}
+}
+
+func anthropicWebSearchQuery(messages []anthropicMessage) string {
+	const prefix = "perform a web search for the query:"
+	for index := len(messages) - 1; index >= 0; index-- {
+		if !strings.EqualFold(strings.TrimSpace(messages[index].Role), "user") {
+			continue
+		}
+		text := anthropicMessageText(messages[index].Content)
+		if text == "" {
+			continue
+		}
+		if offset := strings.Index(strings.ToLower(text), prefix); offset >= 0 {
+			text = strings.TrimSpace(text[offset+len(prefix):])
+		}
+		return truncateRunes(strings.TrimSpace(text), 4096)
+	}
+	return ""
+}
+
+func anthropicMessageText(raw json.RawMessage) string {
+	var text string
+	if json.Unmarshal(raw, &text) == nil {
+		return strings.TrimSpace(text)
+	}
+	var blocks []struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	}
+	if json.Unmarshal(raw, &blocks) != nil {
+		return ""
+	}
+	parts := make([]string, 0, len(blocks))
+	for _, block := range blocks {
+		if block.Type == "text" && strings.TrimSpace(block.Text) != "" {
+			parts = append(parts, strings.TrimSpace(block.Text))
+		}
+	}
+	return strings.Join(parts, "\n")
+}
+
+func truncateRunes(value string, limit int) string {
+	if limit <= 0 {
+		return ""
+	}
+	runes := []rune(value)
+	if len(runes) <= limit {
+		return value
+	}
+	return string(runes[:limit])
+}
+
 func convertAnthropicWebSearchTool(tool map[string]json.RawMessage, index int) (map[string]any, error) {
 	converted := map[string]any{"type": "web_search"}
 	for key, raw := range tool {
 		switch key {
 		case "type", "name", "cache_control":
 			continue
-		case "max_uses", "allowed_domains", "blocked_domains", "user_location":
+		case "allowed_domains", "blocked_domains", "excluded_domains":
 			var value any
 			if json.Unmarshal(raw, &value) != nil {
 				return nil, fmt.Errorf("tools[%d].%s 无效", index, key)
 			}
-			if key == "allowed_domains" || key == "blocked_domains" {
-				domains, ok := value.([]any)
-				if !ok {
-					return nil, fmt.Errorf("tools[%d].%s 必须是字符串数组", index, key)
-				}
-				if len(domains) > 5 {
-					return nil, fmt.Errorf("tools[%d].%s 不能超过 5 个域名", index, key)
-				}
-				for domainIndex, domain := range domains {
-					if text, ok := domain.(string); !ok || strings.TrimSpace(text) == "" {
-						return nil, fmt.Errorf("tools[%d].%s[%d] 必须是非空字符串", index, key, domainIndex)
-					}
+			domains, ok := value.([]any)
+			if !ok {
+				return nil, fmt.Errorf("tools[%d].%s 必须是字符串数组", index, key)
+			}
+			if len(domains) > MaxWebSearchDomains {
+				return nil, fmt.Errorf("tools[%d].%s 不能超过 %d 个域名", index, key, MaxWebSearchDomains)
+			}
+			for domainIndex, domain := range domains {
+				if text, ok := domain.(string); !ok || strings.TrimSpace(text) == "" {
+					return nil, fmt.Errorf("tools[%d].%s[%d] 必须是非空字符串", index, key, domainIndex)
 				}
 			}
-			converted[key] = value
+			field := key
+			if field == "blocked_domains" {
+				field = "excluded_domains"
+			}
+			filters, _ := converted["filters"].(map[string]any)
+			if filters == nil {
+				filters = make(map[string]any, 2)
+			}
+			if len(domains) > 0 {
+				if _, exists := filters[field]; exists {
+					return nil, fmt.Errorf("tools[%d].%s 与同义域名过滤字段重复", index, key)
+				}
+				other := "allowed_domains"
+				if field == other {
+					other = "excluded_domains"
+				}
+				if existing, ok := filters[other].([]any); ok && len(existing) > 0 {
+					return nil, fmt.Errorf("tools[%d] 不能同时设置 allowed_domains 和 blocked_domains/excluded_domains", index)
+				}
+				filters[field] = value
+				converted["filters"] = filters
+			}
+		case "max_uses", "user_location", "search_context_size":
+			// These Anthropic controls have no equivalent in the Build web-search wire contract,
+			// preventing unknown parameters from causing the upstream to reject the request.
+			continue
 		default:
-			return nil, fmt.Errorf("Grok Build 0.2.99 不支持 Anthropic web search 字段 tools[%d].%s", index, key)
+			// Preserve forward compatibility with future hosted-tool optional fields.
+			continue
 		}
 	}
 	return converted, nil
@@ -594,7 +853,7 @@ func anthropicThinkingEffort(budget int) string {
 	}
 }
 
-func convertAnthropicToolChoice(choice anthropicToolChoice) (any, bool, error) {
+func convertAnthropicToolChoice(choice anthropicToolChoice, hasHostedWebSearch bool) (any, bool, error) {
 	parallel := !choice.DisableParallelToolUse
 	switch choice.Type {
 	case "auto", "none":
@@ -604,6 +863,11 @@ func convertAnthropicToolChoice(choice anthropicToolChoice) (any, bool, error) {
 	case "tool":
 		if strings.TrimSpace(choice.Name) == "" {
 			return nil, false, errors.New("tool_choice.tool 缺少 name")
+		}
+		// Claude Code secondary search uses a hosted tool with name=web_search.
+		// When only one hosted tool remains, Grok Build accepts only required tool_choice.
+		if hasHostedWebSearch && strings.EqualFold(strings.TrimSpace(choice.Name), "web_search") {
+			return "required", parallel, nil
 		}
 		return map[string]any{"type": "function", "name": choice.Name}, parallel, nil
 	default:

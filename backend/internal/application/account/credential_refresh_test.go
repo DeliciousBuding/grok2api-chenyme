@@ -14,6 +14,7 @@ import (
 	"github.com/chenyme/grok2api/backend/internal/infra/persistence/relational"
 	"github.com/chenyme/grok2api/backend/internal/infra/provider"
 	"github.com/chenyme/grok2api/backend/internal/infra/runtime/memory"
+	"github.com/chenyme/grok2api/backend/internal/repository"
 )
 
 func TestEnsureCredentialReusesRotatedTokenAndThrottlesForcedRefresh(t *testing.T) {
@@ -55,12 +56,54 @@ func TestEnsureCredentialReusesRotatedTokenAndThrottlesForcedRefresh(t *testing.
 		t.Fatalf("refresh after cooldown = %#v, count = %d", afterCooldown, adapter.refreshCount.Load())
 	}
 
-	manual, err := service.ensureCredential(ctx, afterCooldown, true, true, false)
+	manual, err := service.ensureCredential(ctx, afterCooldown, ensureCredentialOptions{force: true, bypassCooldown: true, retryPermanentOnce: true})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if adapter.refreshCount.Load() != 3 || manual.EncryptedAccessToken != "access-3" {
 		t.Fatalf("manual refresh did not bypass cooldown: count = %d", adapter.refreshCount.Load())
+	}
+}
+
+func TestEnsureCredentialPreservesBotFlagWhenRefreshedTokenCannotBeInspected(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 7, 11, 12, 0, 0, 0, time.UTC)
+	service, credential, _ := newCredentialRefreshTestService(t, now)
+	service.now = func() time.Time { return now }
+	credential.BuildBotFlagSource = 2
+	credential, err := service.accounts.Update(ctx, credential)
+	if err != nil {
+		t.Fatal(err)
+	}
+	refreshed, err := service.EnsureCredential(ctx, credential, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if refreshed.BuildBotFlagSource != 2 {
+		t.Fatalf("refreshed source = %d, want preserved source 2", refreshed.BuildBotFlagSource)
+	}
+}
+
+func TestEnsureCredentialPersistsRotatedTokenAfterRequestCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	now := time.Date(2026, 7, 11, 12, 0, 0, 0, time.UTC)
+	service, credential, adapter := newCredentialRefreshTestService(t, now)
+	service.now = func() time.Time { return now }
+	adapter.afterRefresh = cancel
+
+	refreshed, err := service.EnsureCredential(ctx, credential, true)
+	if err != nil {
+		t.Fatalf("refresh after request cancellation = %v", err)
+	}
+	if refreshed.EncryptedAccessToken != "access-1" || refreshed.EncryptedRefreshToken != "refresh-1" {
+		t.Fatalf("refreshed credential = %#v", refreshed)
+	}
+	stored, err := service.accounts.Get(context.Background(), credential.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.EncryptedAccessToken != "access-1" || stored.EncryptedRefreshToken != "refresh-1" || stored.LastRefreshAt == nil {
+		t.Fatalf("rotated credential was not persisted: %#v", stored)
 	}
 }
 
@@ -150,7 +193,7 @@ func TestEnsureCredentialRefreshesWhenAccessTokenIsMissing(t *testing.T) {
 	now := time.Date(2026, 7, 11, 12, 0, 0, 0, time.UTC)
 	service, credential, adapter := newCredentialRefreshTestService(t, now)
 	service.now = func() time.Time { return now }
-	credential, err := service.accounts.UpdateTokens(ctx, credential.ID, "", "refresh-only", now.Add(time.Hour))
+	credential, err := service.accounts.UpdateTokens(ctx, credential.ID, "", "refresh-only", now.Add(time.Hour), 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -252,7 +295,7 @@ func TestStartupRecoveryRefreshesExpiredCredential(t *testing.T) {
 	now := time.Now().UTC()
 	service, credential, adapter := newCredentialRefreshTestService(t, now)
 	service.now = func() time.Time { return now }
-	expired, err := service.accounts.UpdateTokens(context.Background(), credential.ID, credential.EncryptedAccessToken, credential.EncryptedRefreshToken, now.Add(-time.Minute))
+	expired, err := service.accounts.UpdateTokens(context.Background(), credential.ID, credential.EncryptedAccessToken, credential.EncryptedRefreshToken, now.Add(-time.Minute), 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -273,7 +316,7 @@ func TestStartupRecoveryRespectsContextBudget(t *testing.T) {
 	now := time.Now().UTC()
 	service, credential, adapter := newCredentialRefreshTestService(t, now)
 	service.now = func() time.Time { return now }
-	if _, err := service.accounts.UpdateTokens(context.Background(), credential.ID, credential.EncryptedAccessToken, credential.EncryptedRefreshToken, now.Add(-time.Minute)); err != nil {
+	if _, err := service.accounts.UpdateTokens(context.Background(), credential.ID, credential.EncryptedAccessToken, credential.EncryptedRefreshToken, now.Add(-time.Minute), 0); err != nil {
 		t.Fatal(err)
 	}
 	adapter.delay = time.Second
@@ -324,7 +367,7 @@ func TestCredentialRefreshFailureDistinguishesTransientAndPermanent(t *testing.T
 	service, credential, adapter := newCredentialRefreshTestService(t, now)
 	service.now = func() time.Time { return now }
 
-	adapter.refreshErr = &provider.CredentialRefreshError{Status: 503, Code: "oauth_unavailable"}
+	adapter.refreshErr = &provider.CredentialRefreshError{Status: 503, Code: "oauth_unavailable", Message: "Please retry later", Response: `{"error":"oauth_unavailable","message":"Please retry later"}`}
 	if _, err := service.EnsureCredential(ctx, credential, true); err == nil {
 		t.Fatal("transient refresh unexpectedly succeeded")
 	}
@@ -332,12 +375,12 @@ func TestCredentialRefreshFailureDistinguishesTransientAndPermanent(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	if transient.AuthStatus != accountdomain.AuthStatusActive || transient.RefreshFailureCount != 1 || transient.LastRefreshErrorCode != "oauth_unavailable" || transient.RefreshPermanent || transient.RefreshDueAt == nil || !transient.RefreshDueAt.After(now) {
+	if transient.AuthStatus != accountdomain.AuthStatusActive || transient.RefreshFailureCount != 1 || transient.LastRefreshErrorStatus != 503 || transient.LastRefreshErrorCode != "oauth_unavailable" || transient.LastRefreshErrorMessage != "Please retry later" || transient.LastRefreshErrorResponse == "" || transient.RefreshPermanent || transient.RefreshDueAt == nil || !transient.RefreshDueAt.After(now) {
 		t.Fatalf("transient state = %#v", transient)
 	}
 
 	service.clearRefreshState(credential.ID)
-	adapter.refreshErr = &provider.CredentialRefreshError{Status: 400, Code: "invalid_grant", Permanent: true}
+	adapter.refreshErr = &provider.CredentialRefreshError{Status: 400, Code: "invalid_grant", Message: "Refresh token has expired", Response: `{"error":"invalid_grant","error_description":"Refresh token has expired"}`, Permanent: true}
 	if _, err := service.EnsureCredential(ctx, transient, true); err == nil {
 		t.Fatal("permanent refresh unexpectedly succeeded")
 	}
@@ -345,7 +388,7 @@ func TestCredentialRefreshFailureDistinguishesTransientAndPermanent(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	if permanent.AuthStatus != accountdomain.AuthStatusActive || permanent.RefreshFailureCount != 2 || permanent.LastRefreshErrorCode != "invalid_grant" || !permanent.RefreshPermanent || permanent.RefreshDueAt == nil || !permanent.RefreshDueAt.Equal(permanent.ExpiresAt) {
+	if permanent.AuthStatus != accountdomain.AuthStatusActive || permanent.RefreshFailureCount != 2 || permanent.LastRefreshErrorStatus != 400 || permanent.LastRefreshErrorCode != "invalid_grant" || permanent.LastRefreshErrorMessage != "Refresh token has expired" || permanent.LastRefreshErrorResponse == "" || !permanent.RefreshPermanent || permanent.RefreshDueAt == nil || !permanent.RefreshDueAt.Equal(permanent.ExpiresAt) {
 		t.Fatalf("permanent with valid token should stay active: %#v", permanent)
 	}
 	dueIDs, err := service.accounts.ListDueCredentialRefreshIDs(ctx, now, credentialRefreshBatchSize)
@@ -386,7 +429,7 @@ func TestCredentialRefreshFailureDistinguishesTransientAndPermanent(t *testing.T
 	service.clearRefreshState(credential.ID)
 	expiredCredential := permanent
 	expiredCredential.ExpiresAt = now.Add(-time.Minute)
-	if _, err := service.accounts.UpdateTokens(ctx, permanent.ID, permanent.EncryptedAccessToken, permanent.EncryptedRefreshToken, expiredCredential.ExpiresAt); err != nil {
+	if _, err := service.accounts.UpdateTokens(ctx, permanent.ID, permanent.EncryptedAccessToken, permanent.EncryptedRefreshToken, expiredCredential.ExpiresAt, 0); err != nil {
 		t.Fatal(err)
 	}
 	adapter.refreshErr = &provider.CredentialRefreshError{Status: 400, Code: "invalid_grant", Permanent: true}
@@ -404,6 +447,228 @@ func TestCredentialRefreshFailureDistinguishesTransientAndPermanent(t *testing.T
 	if finalState.AuthStatus != accountdomain.AuthStatusReauthRequired {
 		t.Fatalf("permanent with expired token should be reauthRequired: %#v", finalState)
 	}
+	manualCount := adapter.refreshCount.Load()
+	manualOptions := ensureCredentialOptions{force: true, bypassCooldown: true, retryPermanentOnce: true}
+	if _, err := service.ensureCredential(ctx, finalState, manualOptions); err == nil {
+		t.Fatal("manual retry should surface the repeated invalid_grant")
+	}
+	if adapter.refreshCount.Load() != manualCount+1 {
+		t.Fatalf("manual retry did not issue exactly one oauth request: before=%d after=%d", manualCount, adapter.refreshCount.Load())
+	}
+	adapter.refreshErr = nil
+	latest, err := service.accounts.Get(ctx, finalState.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recovered, err := service.ensureCredential(ctx, latest, manualOptions)
+	if err != nil {
+		t.Fatalf("manual retry did not recover credential: %v", err)
+	}
+	if recovered.AuthStatus != accountdomain.AuthStatusActive || recovered.RefreshPermanent || recovered.LastRefreshErrorCode != "" {
+		t.Fatalf("manual recovery state = %#v", recovered)
+	}
+}
+
+func TestCredentialRefreshRejectsFalsePermanentClassification(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC()
+	service, credential, adapter := newCredentialRefreshTestService(t, now)
+	service.now = func() time.Time { return now.Add(2 * time.Hour) }
+	adapter.refreshErr = &provider.CredentialRefreshError{Status: 401, Code: "invalid_client", Message: "Client authentication failed", Permanent: true}
+
+	current := credential
+	for attempt := 0; attempt < credentialUnclassifiedAuthLimit+1; attempt++ {
+		service.clearRefreshState(credential.ID)
+		if _, err := service.EnsureCredential(ctx, current, true); err == nil {
+			t.Fatal("refresh unexpectedly succeeded")
+		}
+		var err error
+		current, err = service.accounts.Get(ctx, credential.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if current.RefreshPermanent || current.RefreshUnclassifiedAuthCount != 0 || current.AuthStatus != accountdomain.AuthStatusActive || current.RefreshDueAt == nil || current.RefreshDueAt.Before(service.now().Add(credentialConfigurationRetry)) {
+		t.Fatalf("configuration error was treated as an account rejection: %#v", current)
+	}
+}
+
+func TestCredentialRefreshConvergesRepeatedUnclassifiedAuthRejectionAfterExpiry(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC()
+	service, credential, adapter := newCredentialRefreshTestService(t, now)
+	service.now = func() time.Time { return now }
+	adapter.refreshErr = &provider.CredentialRefreshError{Status: 401, Code: "oauth_http_401", Message: "Unauthorized"}
+
+	current := credential
+	for attempt := 1; attempt <= credentialUnclassifiedAuthLimit; attempt++ {
+		service.clearRefreshState(credential.ID)
+		if _, err := service.EnsureCredential(ctx, current, true); err == nil {
+			t.Fatalf("refresh attempt %d unexpectedly succeeded", attempt)
+		}
+		var err error
+		current, err = service.accounts.Get(ctx, credential.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if current.AuthStatus != accountdomain.AuthStatusActive || current.RefreshPermanent || current.RefreshUnclassifiedAuthCount != attempt {
+			t.Fatalf("attempt %d state = %#v", attempt, current)
+		}
+	}
+
+	service.now = func() time.Time { return credential.ExpiresAt.Add(time.Minute) }
+	service.clearRefreshState(credential.ID)
+	if _, err := service.EnsureCredential(ctx, current, true); err == nil {
+		t.Fatal("expired unclassified rejection unexpectedly succeeded")
+	}
+	converged, err := service.accounts.Get(ctx, credential.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if converged.AuthStatus != accountdomain.AuthStatusReauthRequired || converged.RefreshPermanent || converged.RefreshUnclassifiedAuthCount != credentialUnclassifiedAuthLimit+1 {
+		t.Fatalf("unclassified rejection did not converge safely: %#v", converged)
+	}
+
+	adapter.refreshErr = nil
+	service.clearRefreshState(credential.ID)
+	recovered, err := service.ensureCredential(ctx, converged, ensureCredentialOptions{force: true, bypassCooldown: true, retryPermanentOnce: true})
+	if err != nil {
+		t.Fatalf("manual refresh did not recover unclassified reauth state: %v", err)
+	}
+	if recovered.AuthStatus != accountdomain.AuthStatusActive || recovered.RefreshPermanent || recovered.RefreshUnclassifiedAuthCount != 0 {
+		t.Fatalf("manual recovery state = %#v", recovered)
+	}
+}
+
+func TestCredentialRefreshUnclassifiedAuthCountResetsOnDifferentFailureAndSuccess(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC()
+	service, credential, adapter := newCredentialRefreshTestService(t, now)
+	service.now = func() time.Time { return now }
+	current := credential
+
+	adapter.refreshErr = &provider.CredentialRefreshError{Status: 400, Code: "oauth_http_400"}
+	for attempt := 1; attempt <= 2; attempt++ {
+		service.clearRefreshState(credential.ID)
+		if _, err := service.EnsureCredential(ctx, current, true); err == nil {
+			t.Fatal("unclassified refresh unexpectedly succeeded")
+		}
+		var err error
+		current, err = service.accounts.Get(ctx, credential.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if current.RefreshUnclassifiedAuthCount != 2 {
+		t.Fatalf("unclassified count = %d", current.RefreshUnclassifiedAuthCount)
+	}
+
+	adapter.refreshErr = &provider.CredentialRefreshError{Status: 503, Code: "temporarily_unavailable"}
+	service.clearRefreshState(credential.ID)
+	if _, err := service.EnsureCredential(ctx, current, true); err == nil {
+		t.Fatal("transient refresh unexpectedly succeeded")
+	}
+	var err error
+	current, err = service.accounts.Get(ctx, credential.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if current.RefreshUnclassifiedAuthCount != 0 || current.AuthStatus != accountdomain.AuthStatusActive {
+		t.Fatalf("different failure did not reset unclassified count: %#v", current)
+	}
+
+	adapter.refreshErr = &provider.CredentialRefreshError{Status: 400, Code: "oauth_http_400"}
+	service.clearRefreshState(credential.ID)
+	if _, err := service.EnsureCredential(ctx, current, true); err == nil {
+		t.Fatal("unclassified refresh unexpectedly succeeded")
+	}
+	current, err = service.accounts.Get(ctx, credential.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if current.RefreshUnclassifiedAuthCount != 1 {
+		t.Fatalf("new unclassified sequence count = %d", current.RefreshUnclassifiedAuthCount)
+	}
+
+	adapter.refreshErr = nil
+	service.clearRefreshState(credential.ID)
+	recovered, err := service.EnsureCredential(ctx, current, true)
+	if err != nil {
+		t.Fatalf("successful refresh failed: %v", err)
+	}
+	if recovered.RefreshUnclassifiedAuthCount != 0 || recovered.RefreshFailureCount != 0 || recovered.AuthStatus != accountdomain.AuthStatusActive {
+		t.Fatalf("successful refresh did not clear rejection state: %#v", recovered)
+	}
+}
+
+func TestHistoricalNonTerminalPermanentStateCanRefreshAgain(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC()
+	service, credential, adapter := newCredentialRefreshTestService(t, now)
+	service.now = func() time.Time { return now }
+	if err := service.accounts.UpdateCredentialRefreshFailure(ctx, credential.ID, repository.CredentialRefreshFailure{
+		Count: 1, RetryAt: now, Status: 400, Code: "oauth_http_400", Message: "historical status-only classification", Permanent: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	stuck, err := service.accounts.Get(ctx, credential.ID)
+	if err != nil || !stuck.RefreshPermanent {
+		t.Fatalf("historical state = %#v err=%v", stuck, err)
+	}
+
+	recovered, err := service.EnsureCredential(ctx, stuck, true)
+	if err != nil {
+		t.Fatalf("historical non-terminal state did not retry: %v", err)
+	}
+	if recovered.RefreshPermanent || recovered.LastRefreshErrorCode != "" || adapter.refreshCount.Load() != 1 {
+		t.Fatalf("recovered credential = %#v count=%d", recovered, adapter.refreshCount.Load())
+	}
+}
+
+func TestCredentialDecryptFailedAllowsRetryAfterKeyRecovery(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC()
+	service, credential, adapter := newCredentialRefreshTestService(t, now)
+	service.now = func() time.Time { return now }
+
+	// 旧行为会把 decrypt_failed 标 permanent；模拟已落库的 permanent 状态。
+	if err := service.accounts.UpdateCredentialRefreshFailure(ctx, credential.ID, repository.CredentialRefreshFailure{Count: 1, RetryAt: now.Add(time.Hour), Code: "credential_decrypt_failed", Message: "Stored credential could not be decrypted", Permanent: true}); err != nil {
+		t.Fatal(err)
+	}
+	stuck, err := service.accounts.Get(ctx, credential.ID)
+	if err != nil || !stuck.RefreshPermanent || stuck.LastRefreshErrorCode != "credential_decrypt_failed" {
+		t.Fatalf("setup stuck state = %#v err=%v", stuck, err)
+	}
+
+	// 密钥恢复后：手动 force 必须能再次发起刷新。
+	adapter.refreshErr = nil
+	service.clearRefreshState(credential.ID)
+	recovered, err := service.EnsureCredential(ctx, stuck, true)
+	if err != nil {
+		t.Fatalf("force refresh after decrypt_failed should retry: %v", err)
+	}
+	if recovered.RefreshPermanent || recovered.LastRefreshErrorStatus != 0 || recovered.LastRefreshErrorCode != "" || recovered.LastRefreshErrorMessage != "" || recovered.LastRefreshErrorResponse != "" || adapter.refreshCount.Load() < 1 {
+		t.Fatalf("decrypt_failed was not cleared after successful refresh: %#v count=%d", recovered, adapter.refreshCount.Load())
+	}
+
+	// invalid_grant 仍须保持永久阻断。
+	service.clearRefreshState(credential.ID)
+	adapter.refreshErr = &provider.CredentialRefreshError{Status: 400, Code: "invalid_grant", Permanent: true}
+	if _, err := service.EnsureCredential(ctx, recovered, true); err == nil {
+		t.Fatal("invalid_grant should fail")
+	}
+	blocked, err := service.accounts.Get(ctx, credential.ID)
+	if err != nil || !blocked.RefreshPermanent || blocked.LastRefreshErrorCode != "invalid_grant" {
+		t.Fatalf("invalid_grant permanent state = %#v err=%v", blocked, err)
+	}
+	// force 也不得再打 OAuth（真正永久）
+	count := adapter.refreshCount.Load()
+	if _, err := service.EnsureCredential(ctx, blocked, true); err == nil {
+		t.Fatal("invalid_grant force should still be blocked")
+	}
+	if adapter.refreshCount.Load() != count {
+		t.Fatalf("invalid_grant forced another oauth call: before=%d after=%d", count, adapter.refreshCount.Load())
+	}
 }
 
 func TestRefreshAllTokensSkipsUnrefreshableAccounts(t *testing.T) {
@@ -419,8 +684,19 @@ func TestRefreshAllTokensSkipsUnrefreshableAccounts(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	invalid, _, err := service.accounts.UpsertByIdentity(ctx, accountdomain.Credential{
+		Provider: accountdomain.ProviderBuild, Name: "invalid-refreshable", SourceKey: "invalid-refreshable",
+		EncryptedAccessToken: "access-invalid", EncryptedRefreshToken: "refresh-invalid", ExpiresAt: now.Add(time.Hour), Enabled: true, AuthStatus: accountdomain.AuthStatusActive,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	invalid.AuthStatus = accountdomain.AuthStatusReauthRequired
+	if _, err := service.accounts.Update(ctx, invalid); err != nil {
+		t.Fatal(err)
+	}
 
-	progress := make([][2]int, 0, 3)
+	progress := make([][2]int, 0, 4)
 	succeeded, failed, skipped, err := service.RefreshAllTokensWithProgress(ctx, func(completed, total int) error {
 		progress = append(progress, [2]int{completed, total})
 		return nil
@@ -428,11 +704,70 @@ func TestRefreshAllTokensSkipsUnrefreshableAccounts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if succeeded != 2 || failed != 0 || skipped != 1 || adapter.refreshCount.Load() != 2 {
+	if succeeded != 3 || failed != 0 || skipped != 1 || adapter.refreshCount.Load() != 3 {
 		t.Fatalf("result = %d/%d/%d, refresh count = %d", succeeded, failed, skipped, adapter.refreshCount.Load())
 	}
-	if len(progress) != 3 || progress[0] != [2]int{0, 2} || progress[1] != [2]int{1, 2} || progress[2] != [2]int{2, 2} {
+	if len(progress) != 4 || progress[0] != [2]int{0, 3} || progress[1] != [2]int{1, 3} || progress[2] != [2]int{2, 3} || progress[3] != [2]int{3, 3} {
 		t.Fatalf("progress = %#v", progress)
+	}
+	recovered, err := service.accounts.Get(ctx, invalid.ID)
+	if err != nil || recovered.AuthStatus != accountdomain.AuthStatusActive {
+		t.Fatalf("invalid account was not recovered: %#v err=%v", recovered, err)
+	}
+}
+
+func TestBatchRefreshTokensRefreshesOnlySelectedEligibleAccounts(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 7, 19, 10, 0, 0, 0, time.UTC)
+	service, refreshable, adapter := newCredentialRefreshTestService(t, now)
+	service.now = func() time.Time { return now }
+	selected := []uint64{refreshable.ID}
+	var invalidID uint64
+	for _, value := range []accountdomain.Credential{
+		{Provider: accountdomain.ProviderBuild, Name: "missing-refresh", SourceKey: "missing-refresh", EncryptedAccessToken: "access", Enabled: true, AuthStatus: accountdomain.AuthStatusActive},
+		{Provider: accountdomain.ProviderBuild, Name: "disabled", SourceKey: "disabled", EncryptedAccessToken: "access", EncryptedRefreshToken: "refresh", Enabled: true, AuthStatus: accountdomain.AuthStatusActive},
+		{Provider: accountdomain.ProviderBuild, Name: "invalid", SourceKey: "invalid", EncryptedAccessToken: "access", EncryptedRefreshToken: "refresh", Enabled: true, AuthStatus: accountdomain.AuthStatusActive},
+	} {
+		created, _, err := service.accounts.UpsertByIdentity(ctx, value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		needsUpdate := false
+		if value.Name == "disabled" {
+			created.Enabled = false
+			needsUpdate = true
+		}
+		if value.Name == "invalid" {
+			created.AuthStatus = accountdomain.AuthStatusReauthRequired
+			invalidID = created.ID
+			needsUpdate = true
+		}
+		if needsUpdate {
+			created, err = service.accounts.Update(ctx, created)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		selected = append(selected, created.ID)
+	}
+
+	succeeded, failed, skipped, err := service.BatchRefreshTokens(ctx, append(selected, refreshable.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if succeeded != 2 || failed != 0 || skipped != 2 || adapter.refreshCount.Load() != 2 {
+		t.Fatalf("result = %d/%d/%d, refresh count = %d", succeeded, failed, skipped, adapter.refreshCount.Load())
+	}
+	updated, err := service.accounts.Get(ctx, refreshable.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.EncryptedAccessToken == "" || updated.EncryptedAccessToken == "access-0" {
+		t.Fatalf("refreshed access token = %q", updated.EncryptedAccessToken)
+	}
+	recovered, err := service.accounts.Get(ctx, invalidID)
+	if err != nil || recovered.AuthStatus != accountdomain.AuthStatusActive {
+		t.Fatalf("selected invalid account was not recovered: %#v err=%v", recovered, err)
 	}
 }
 
@@ -505,6 +840,7 @@ type credentialRefreshAdapter struct {
 	billing      accountdomain.Billing
 	billingErr   error
 	refreshErr   error
+	afterRefresh func()
 }
 
 func (a *credentialRefreshAdapter) Provider() accountdomain.Provider {
@@ -534,7 +870,10 @@ func (a *credentialRefreshAdapter) RefreshCredential(ctx context.Context, _ acco
 	if a.refreshErr != nil {
 		return provider.RefreshedCredential{}, a.refreshErr
 	}
-	return provider.RefreshedCredential{EncryptedAccessToken: fmt.Sprintf("access-%d", count), EncryptedRefreshToken: fmt.Sprintf("refresh-%d", count), ExpiresAt: time.Now().UTC().Add(time.Hour)}, nil
+	if a.afterRefresh != nil {
+		a.afterRefresh()
+	}
+	return provider.RefreshedCredential{EncryptedAccessToken: fmt.Sprintf("access-%d", count), EncryptedRefreshToken: fmt.Sprintf("refresh-%d", count), ExpiresAt: time.Now().UTC().Add(time.Hour), RefreshTokenRotated: true}, nil
 }
 
 func (a *credentialRefreshAdapter) ForwardResponse(context.Context, provider.ResponseResourceRequest) (*provider.Response, error) {

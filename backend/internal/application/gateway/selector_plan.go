@@ -3,8 +3,8 @@ package gateway
 import (
 	"container/heap"
 	"context"
+	"crypto/sha256"
 	"fmt"
-	"strconv"
 	"time"
 
 	"github.com/chenyme/grok2api/backend/internal/domain/account"
@@ -12,12 +12,16 @@ import (
 )
 
 type candidateScore struct {
-	index        int
-	tier         int
-	billingFresh bool
-	inFlight     int
-	remaining    float64
-	lastSelected time.Time
+	index             int
+	webCatalogSupport bool
+	tier              int
+	preferFreeBuild   bool
+	quotaKnown        bool
+	quotaAvailable    bool
+	billingFresh      bool
+	inFlight          int
+	remaining         float64
+	lastSelected      time.Time
 }
 
 // candidatePlan 使用线性建堆保留完整路由优先级，并允许 claim 失败后按顺序取下一账号。
@@ -58,11 +62,31 @@ func (p *candidatePlan) Next() (account.RoutingCandidate, bool) {
 func candidateScoreBetter(values []account.RoutingCandidate, leftScore, rightScore candidateScore) bool {
 	leftCandidate, rightCandidate := values[leftScore.index], values[rightScore.index]
 	left, right := leftCandidate.Credential, rightCandidate.Credential
-	if leftCandidate.SupportsModel != rightCandidate.SupportsModel {
-		return leftCandidate.SupportsModel
+	leftSupports, rightSupports := leftCandidate.SupportsModel, rightCandidate.SupportsModel
+	leftKnown, rightKnown := leftCandidate.ModelCapabilityKnown, rightCandidate.ModelCapabilityKnown
+	if leftScore.webCatalogSupport {
+		leftSupports, leftKnown = true, true
 	}
-	if leftCandidate.ModelCapabilityKnown != rightCandidate.ModelCapabilityKnown {
-		return leftCandidate.ModelCapabilityKnown
+	if rightScore.webCatalogSupport {
+		rightSupports, rightKnown = true, true
+	}
+	if leftSupports != rightSupports {
+		return leftSupports
+	}
+	if leftKnown != rightKnown {
+		return leftKnown
+	}
+	// A synced remote window with remaining quota is a stronger routing signal
+	// than priority or tier. Unknown windows remain eligible as a fallback, but
+	// cannot displace an account whose requested mode is known to be available.
+	if leftScore.quotaAvailable != rightScore.quotaAvailable {
+		return leftScore.quotaAvailable
+	}
+	if leftScore.quotaKnown != rightScore.quotaKnown {
+		return leftScore.quotaKnown
+	}
+	if leftScore.preferFreeBuild != rightScore.preferFreeBuild {
+		return leftScore.preferFreeBuild
 	}
 	if leftScore.tier != rightScore.tier {
 		return leftScore.tier < rightScore.tier
@@ -87,52 +111,151 @@ func candidateScoreBetter(values []account.RoutingCandidate, leftScore, rightSco
 
 // planCandidates 批量读取动态并发状态，并以 O(n) 建堆生成保持原比较规则的候选计划。
 func (s *Selector) planCandidates(ctx context.Context, values []account.RoutingCandidate, now time.Time, tierOrder []account.WebTier) (*candidatePlan, error) {
-	keys := make([]string, len(values))
-	for index, candidate := range values {
-		keys[index] = accountConcurrencyKey(candidate.Credential.ID)
+	return s.planCandidateIndexes(ctx, values, nil, now, tierOrder)
+}
+
+// planCandidateIndexes 在不可变候选快照上按下标规划，避免过滤阶段复制完整账号结构。
+// indexes 为 nil 时表示使用 values 的全部元素。
+func (s *Selector) planCandidateIndexes(ctx context.Context, values []account.RoutingCandidate, indexes []int, now time.Time, tierOrder []account.WebTier) (*candidatePlan, error) {
+	return s.planCandidateIndexesWithHints(ctx, values, indexes, now, tierOrder, nil, s.preferFreeBuildEnabled())
+}
+
+func (s *Selector) planCandidateIndexesWithHints(ctx context.Context, values []account.RoutingCandidate, indexes []int, now time.Time, tierOrder []account.WebTier, concurrencyHints map[int]int, preferFreeBuild bool) (*candidatePlan, error) {
+	length := len(indexes)
+	if indexes == nil {
+		length = len(values)
 	}
-	var concurrencySnapshot map[string]int
-	batchReader, batched := s.concurrency.(repository.ConcurrencySnapshotReader)
-	if batched {
-		var err error
-		concurrencySnapshot, err = batchReader.CurrentMany(ctx, keys)
+	inFlight := make([]int, length)
+	if concurrencyHints == nil {
+		keys := make([]string, length)
+		for position := range length {
+			index := position
+			if indexes != nil {
+				index = indexes[position]
+			}
+			keys[position] = accountConcurrencyKey(values[index].Credential.ID)
+		}
+		concurrencySnapshot, err := s.loadConcurrencySnapshot(ctx, keys)
 		if err != nil {
-			return nil, fmt.Errorf("批量读取账号并发租约: %w", err)
+			return nil, err
 		}
-	}
-	inFlight := make([]int, len(values))
-	for index := range values {
-		if batched {
-			inFlight[index] = concurrencySnapshot[keys[index]]
-			continue
+		for position := range length {
+			inFlight[position] = concurrencySnapshot[keys[position]]
 		}
-		current, err := s.concurrency.Current(ctx, keys[index])
-		if err != nil {
-			return nil, fmt.Errorf("读取账号并发租约: %w", err)
+	} else {
+		missingIndexes := make([]int, 0, length)
+		keys := make([]string, 0, length)
+		for position := range length {
+			index := position
+			if indexes != nil {
+				index = indexes[position]
+			}
+			if _, exists := concurrencyHints[index]; exists {
+				continue
+			}
+			missingIndexes = append(missingIndexes, index)
+			keys = append(keys, accountConcurrencyKey(values[index].Credential.ID))
 		}
-		inFlight[index] = current
+		if len(keys) > 0 {
+			concurrencySnapshot, err := s.loadConcurrencySnapshot(ctx, keys)
+			if err != nil {
+				return nil, err
+			}
+			for position, index := range missingIndexes {
+				concurrencyHints[index] = concurrencySnapshot[keys[position]]
+			}
+		}
+		for position := range length {
+			index := position
+			if indexes != nil {
+				index = indexes[position]
+			}
+			inFlight[position] = concurrencyHints[index]
+		}
 	}
 
-	s.mu.Lock()
-	scores := make([]candidateScore, len(values))
-	for index, candidate := range values {
+	s.selectionMu.RLock()
+	scores := make([]candidateScore, 0, length)
+	for position := range length {
+		index := position
+		if indexes != nil {
+			index = indexes[position]
+		}
+		candidate := values[index]
+		limit := candidate.Credential.MaxConcurrent
+		if limit <= 0 {
+			limit = account.DefaultMaxConcurrent
+		}
+		// 已知满载的账号不进入计划，避免高优先级满载账号逐个 claim 失败后
+		// 才轮到仍有容量的低优先级账号。
+		if inFlight[position] >= limit {
+			continue
+		}
 		score := candidateScore{
 			index: index, tier: tierOrderRank(tierOrder, candidate.Credential.WebTier),
-			inFlight: inFlight[index], lastSelected: s.lastSelectedAt[candidate.Credential.ID],
+			webCatalogSupport: candidate.Credential.Provider == account.ProviderWeb && len(tierOrder) > 0 && webTierInOrder(tierOrder, candidate.Credential.WebTier),
+			preferFreeBuild:   preferFreeBuild && candidate.IsKnownFreeBuild(),
+			inFlight:          inFlight[position], lastSelected: s.lastSelectedAt[candidate.Credential.ID],
+		}
+		// 只有真实上游快照能够证明账号具备该模式额度。历史默认值和
+		// 本地预测值都属于未知能力，只保留为路由兜底。
+		if candidate.QuotaWindow != nil && candidate.QuotaWindow.Source == account.QuotaSourceUpstream {
+			score.quotaKnown = true
+			score.quotaAvailable = candidate.QuotaWindow.Remaining > 0
 		}
 		if candidate.Billing != nil {
 			score.remaining = candidate.Billing.Remaining()
 			score.billingFresh = now.Sub(candidate.Billing.SyncedAt) <= 30*time.Minute
 		}
-		scores[index] = score
+		scores = append(scores, score)
 	}
-	s.mu.Unlock()
-
+	s.selectionMu.RUnlock()
 	plan := &candidatePlan{values: values, scores: scores}
 	heap.Init(plan)
 	return plan, nil
 }
 
+// loadConcurrencySnapshot 在极短窗口内合并相同候选池的并发快照读取。
+// 快照只参与排序，最终容量仍由原子 Acquire 校验，因此陈旧快照不会突破账号并发上限。
+func (s *Selector) loadConcurrencySnapshot(ctx context.Context, keys []string) (map[string]int, error) {
+	cacheKey := concurrencySnapshotKey(keys)
+	load := func() (map[string]int, error) {
+		if batchReader, ok := s.concurrency.(repository.ConcurrencySnapshotReader); ok {
+			values, err := batchReader.CurrentMany(ctx, keys)
+			if err != nil {
+				return nil, fmt.Errorf("批量读取账号并发租约: %w", err)
+			}
+			return values, nil
+		}
+		values := make(map[string]int, len(keys))
+		for _, key := range keys {
+			current, err := s.concurrency.Current(ctx, key)
+			if err != nil {
+				return nil, fmt.Errorf("读取账号并发租约: %w", err)
+			}
+			values[key] = current
+		}
+		return values, nil
+	}
+	// 仅测试中的手工 Selector 可能没有初始化缓存，保持最小兼容回退。
+	if s.concurrencySnapshots == nil {
+		return load()
+	}
+	return s.concurrencySnapshots.Load(ctx, cacheKey, time.Now(), load)
+}
+
+func concurrencySnapshotKey(keys []string) [32]byte {
+	hash := sha256.New()
+	separator := []byte{0}
+	for _, key := range keys {
+		_, _ = hash.Write([]byte(key))
+		_, _ = hash.Write(separator)
+	}
+	var result [32]byte
+	copy(result[:], hash.Sum(nil))
+	return result
+}
+
 func accountConcurrencyKey(accountID uint64) string {
-	return "account:" + strconv.FormatUint(accountID, 10)
+	return repository.AccountConcurrencyKey(accountID)
 }
